@@ -1,0 +1,498 @@
+// Copyright (c) 2026-present, Alex Orekhov (everget)
+// This script may be freely distributed under the terms of the GPL-3.0 license.
+//@version=6
+indicator('Volatility Percentile', shorttitle = 'VP', precision = 0)
+
+// References for the volatility estimators
+// Parkinson (1980): https://doi.org/10.1086/296071
+// Garman and Klass (1980): https://doi.org/10.1086/296072
+// Rogers and Satchell (1991): https://doi.org/10.1214/aoap/1177005835
+// Yang and Zhang (2000): https://doi.org/10.1086/209650
+// Logarithmic Garman-Klass: https://www.ivolatility.com/education/logarithmic-garman-klass/
+// Properties of range-based estimators, Molnar (2012): https://doi.org/10.1016/j.irfa.2011.06.012
+// Comparison of range-based estimators, Lapinova and Saichev (2017): https://doi.org/10.1080/23311940.2017.1303931
+// https://www.quantshare.com/sa-114-historical-volatility-estimators
+// https://www.semanticscholar.org/paper/7376f8d701b476878fefb7db72b0af33caf2ea17
+// Archived copies of papers that are no longer online:
+// https://web.archive.org/web/20210212193737/http://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.628.4037&rep=rep1&type=pdf
+// https://web.archive.org/web/20191118030734/http://www.todaysgroep.nl/media/236846/measuring_historic_volatility.pdf
+// https://web.archive.org/web/20061113150614/http://www.nse-india.com/content/press/aug2002a.pdf
+
+//---
+
+import everget/ColorPalettes/1
+
+//---
+
+const int LEVELS_COUNT = 10
+const float PERCENT_SCALE = 100.0
+const int FIRST_QUARTILE_PERCENTILE = 25
+const int MEDIAN_PERCENTILE = 50
+const int THIRD_QUARTILE_PERCENTILE = 75
+const int FAINTEST_HIGHLIGHT_TRANSPARENCY = 95
+// A measure below this share of the price counts as zero, because averages over flat bars can keep a rounding residue
+const float MIN_VOLATILITY = 0.0000001
+
+const int MS_PER_DAY = 86400000
+// Fewer bars than this leave under 5 bars per level
+const int MIN_AUTO_LOOKBACK = 50
+// A free TradingView plan loads 5000 bars, so about 3000 of them still get a full lookback
+const int MAX_AUTO_LOOKBACK = 2000
+// Pine's limit for looking back on a series
+const int MAX_CUSTOM_LOOKBACK = 5000
+
+const float LN_2 = 0.6931471805599453
+const float PARKINSON_DIVISOR = 4 * LN_2
+const float GARMAN_KLASS_CLOSE_COEFFICIENT = 2 * LN_2 - 1
+// iVolatility rounds 2 ln 2 - 1 to 0.39 in its Logarithmic Garman-Klass
+const float LOG_GARMAN_KLASS_CLOSE_COEFFICIENT = 0.39
+// Yang and Zhang's weight k = 0.34 / (1.34 + (n + 1) / (n - 1)), with their optimal alpha of 1.34
+const float YANG_ZHANG_WEIGHT_NUMERATOR = 0.34
+const float YANG_ZHANG_WEIGHT_BASE = 1.34
+const float HALF = 0.5
+
+// Rec. 601 luma weights
+const float LUMA_RED_WEIGHT = 0.299
+const float LUMA_GREEN_WEIGHT = 0.587
+const float LUMA_BLUE_WEIGHT = 0.114
+// Lightest luma, out of 255, a level color may have and still show on a light chart
+const float MAX_LEVEL_LUMA = 225
+const int MIN_SCALE_COLORS_COUNT = 2
+
+// Fully transparent, for the lines that only hold the pane's height
+const color NONE_COLOR = #ffffff00
+
+//---
+
+enum Palette
+    __SingleHue = '--- Single Hue ---'
+    Blues = 'Blues'
+    Greens = 'Greens'
+    Greys = 'Greys'
+    Purples = 'Purples'
+    Reds = 'Reds'
+    __MultiHue = '--- Multi Hue ---'
+    BlueGreen = 'Blue/Green'
+    GreenBlue = 'Green/Blue'
+    OrangeRed = 'Orange/Red'
+    PurpleBlueGreen = 'Purple/Blue/Green'
+    RedPurple = 'Red/Purple'
+    YellowGreen = 'Yellow/Green'
+    YellowGreenBlue = 'Yellow/Green/Blue'
+    YellowOrangeRed = 'Yellow/Orange/Red'
+    __Perceptual = '--- Perceptual ---'
+    Inferno = 'Inferno'
+    Magma = 'Magma'
+    Plasma = 'Plasma'
+    Viridis = 'Viridis'
+
+//---
+
+// Width relative to the price it is measured around. The absolute price keeps it positive on negative-priced spreads.
+normalizeByPrice(float value, float price) =>
+    price != 0 ? value / math.abs(price) : na
+
+// Dennis McNicholl's zero-lag EMA, the basis of his Better Bollinger Bands
+smoothMcNicholl(float src, simple int length) =>
+    float alpha = 2.0 / (length + 1)
+    float ema1 = ta.ema(src, length)
+    float ema2 = ta.ema(ema1, length)
+    ((2 - alpha) * ema1 - ema2) / (1 - alpha)
+
+// Perceived brightness with the Rec. 601 weights: 0 for black through 255 for white
+luma(color value) =>
+    LUMA_RED_WEIGHT * color.r(value) + LUMA_GREEN_WEIGHT * color.g(value) + LUMA_BLUE_WEIGHT * color.b(value)
+
+// The section separators carry no palette and fall back to the default, Orange/Red
+selectLevelPalette(Palette paletteInput) =>
+    switch paletteInput
+        Palette.Blues => ColorPalettes.Blues()
+        Palette.Greens => ColorPalettes.Greens()
+        Palette.Greys => ColorPalettes.Greys()
+        Palette.Purples => ColorPalettes.Purples()
+        Palette.Reds => ColorPalettes.Reds()
+        Palette.BlueGreen => ColorPalettes.BuGn()
+        Palette.GreenBlue => ColorPalettes.GnBu()
+        Palette.OrangeRed => ColorPalettes.OrRd()
+        Palette.PurpleBlueGreen => ColorPalettes.PuBuGn()
+        Palette.RedPurple => ColorPalettes.RdPu()
+        Palette.YellowGreen => ColorPalettes.YlGn()
+        Palette.YellowGreenBlue => ColorPalettes.YlGnBu()
+        Palette.YellowOrangeRed => ColorPalettes.YlOrRd()
+        Palette.Inferno => ColorPalettes.Inferno()
+        Palette.Magma => ColorPalettes.Magma()
+        Palette.Plasma => ColorPalettes.Plasma()
+        Palette.Viridis => ColorPalettes.Viridis()
+        => ColorPalettes.OrRd()
+
+// The library lists its multi-hue and perceptual palettes from dark to light, so the colors are turned light to dark
+// first. Then the leading colors too pale to tell from white on a light chart are dropped, so that the colors mean
+// the same on light and dark charts.
+// No variable here is named scale: that is a namespace, and changes to such an array inside a block are silently lost.
+buildLevelScale(color[] palette) =>
+    color[] lightToDark = array.copy(palette)
+
+    if luma(lightToDark.first()) < luma(lightToDark.last())
+        lightToDark.reverse()
+
+    while lightToDark.size() > MIN_SCALE_COLORS_COUNT and luma(lightToDark.first()) > MAX_LEVEL_LUMA
+        lightToDark.shift()
+
+    lightToDark
+
+// The color at a share of the way from the lightest color, 0, to the darkest, 1. It blends the two neighboring colors
+// where the share falls between them.
+getScaleColor(color[] colorScale, float scaleShare) =>
+    int lastScaleIndex = colorScale.size() - 1
+    float scaleIndex = scaleShare * lastScaleIndex
+    // Clamped so that a share of 1 takes the upper end of the last pair
+    int lowerIndex = math.min(math.floor(scaleIndex), lastScaleIndex - 1)
+    int upperIndex = lowerIndex + 1
+    color lowerColor = colorScale.get(lowerIndex)
+    color upperColor = colorScale.get(upperIndex)
+    color.from_gradient(scaleIndex, lowerIndex, upperIndex, lowerColor, upperColor)
+
+// Spreads the levels evenly over the scale
+buildLevelColors(color[] colorScale) =>
+    color[] levelColors = array.new<color>()
+
+    for level = 1 to LEVELS_COUNT
+        float levelShare = (level - 1) / (LEVELS_COUNT - 1.0)
+        levelColors.push(getScaleColor(colorScale = colorScale, scaleShare = levelShare))
+
+    levelColors
+
+//---
+
+enum Mode
+    Area = 'Area'
+    Columns = 'Columns'
+    StackedColumns = 'Stacked Columns'
+
+const string visualsGroup = 'Visuals'
+
+const string modeTooltip = '''- Area: the exact percentile rank as a filled area, so its height and color change smoothly instead of level by level
+- Columns: one column per bar in the color of its level, so high volatility stands out when many bars are on the chart
+- Stacked Columns: one block per level, each in its own color, so you can see volatility build up level by level'''
+mode = input.enum(Mode.Area, title = 'Mode', tooltip = modeTooltip, group = visualsGroup, display = display.none)
+
+const string paletteTooltip = 'Level 1 takes the lightest color of the palette and level 10 the darkest. The palest colors, which would pass for white on a light chart, are left out, so the colors mean the same on light and dark charts.'
+levelPalette = input.enum(Palette.OrangeRed, title = 'Palette', tooltip = paletteTooltip, group = visualsGroup, display = display.none)
+
+const string mainChartHighlightTooltip = 'Tints the background of bars above High Volatility Threshold on the main chart, behind the candles.'
+isMainChartHighlightEnabled = input.bool(true, title = 'Highlight on Main Chart', tooltip = mainChartHighlightTooltip, group = visualsGroup, display = display.none)
+
+const string paneHighlightTooltip = 'Tints the same bars in the indicator pane, behind the levels.'
+isPaneHighlightEnabled = input.bool(true, title = 'Highlight in Pane', tooltip = paneHighlightTooltip, group = visualsGroup, display = display.none)
+
+const string highlightTransparencyTooltip = 'Transparency of both highlights at level 10. The closer a level is to High Volatility Threshold, the lighter its tint.'
+highlightTransparency = input.int(75, minval = 0, maxval = FAINTEST_HIGHLIGHT_TRANSPARENCY, title = 'Highlight Transparency', tooltip = highlightTransparencyTooltip, active = isMainChartHighlightEnabled or isPaneHighlightEnabled, group = visualsGroup, display = display.none)
+
+//---
+
+enum Measure
+    AtrPercent = 'ATR %'
+    __Bandwidths = '--- Bandwidths ---'
+    BetterBollingerBandwidth = 'Better Bollinger Bandwidth'
+    BollingerBandwidth = 'Bollinger Bandwidth'
+    IqrBandwidth = 'IQR Bandwidth'
+    __GapsIgnored = '--- Gaps Ignored ---'
+    GarmanKlass = 'Garman-Klass'
+    Parkinson = 'Parkinson'
+    RogersSatchell = 'Rogers-Satchell'
+    __GapsIncluded = '--- Gaps Included ---'
+    Ewma = 'EWMA'
+    GarmanKlassYangZhang = 'Garman-Klass-Yang-Zhang'
+    HistoricalVolatility = 'Historical Volatility'
+    LogGarmanKlass = 'Log Garman-Klass'
+    YangZhang = 'Yang-Zhang'
+
+const string volatilityGroup = 'Volatility'
+
+const string measureTooltip = '''How volatility is measured:
+- ATR %: average true range relative to the close, gaps included. A good start on any market
+
+Bandwidths, which measure how spread out prices are, so they also widen in a steady trend, not only in a choppy market:
+- Better Bollinger Bandwidth: mean absolute deviation around Dennis McNicholl's zero-lag average, relative to that average
+- Bollinger Bandwidth: standard deviation of the source relative to its mean
+- IQR Bandwidth: interquartile range of the source relative to its median
+
+Gaps ignored, so only what happens inside each bar counts:
+- Garman-Klass: high-low ranges and open-to-close moves
+- Parkinson: high-low ranges
+- Rogers-Satchell: like Garman-Klass, but a trend does not inflate it. It reads zero on bars that open at one extreme and close at the other, so it does not suit thinly traded minute charts
+
+Gaps included, for markets that often jump between bars, such as stocks:
+- EWMA: returns of the source, with the latest bars counting the most
+- Garman-Klass-Yang-Zhang: Garman-Klass with the gaps added
+- Historical Volatility: standard deviation of the returns of the source, the classic measure
+- Log Garman-Klass: averages the logs of the variances, so a single extreme bar counts less. It uses completed bars only and reacts one bar later
+- Yang-Zhang: gaps, open-to-close moves and Rogers-Satchell combined
+
+Nothing is annualized and band multipliers are left out: a constant factor does not change a rank. To annualize the Volatility (%) in the Data Window for a measure under Gaps Ignored or Gaps Included, multiply it by the square root of the bars in a year: 252 for daily stock bars, 365 for daily crypto bars, 52 for weekly bars, 12 for monthly bars.'''
+measure = input.enum(Measure.AtrPercent, title = 'Volatility Measure', tooltip = measureTooltip, group = volatilityGroup, display = display.none)
+
+const string lengthTooltip = 'Bars the volatility measure is calculated over. A shorter length reacts faster, a longer one is smoother.'
+length = input.int(14, minval = 2, title = 'Length', tooltip = lengthTooltip, group = volatilityGroup, display = display.none)
+
+var bool isSourceUsed = measure == Measure.BetterBollingerBandwidth
+     or measure == Measure.BollingerBandwidth
+     or measure == Measure.IqrBandwidth
+     or measure == Measure.Ewma
+     or measure == Measure.HistoricalVolatility
+src = input.source(close, title = 'Source', active = isSourceUsed, group = volatilityGroup, display = display.none)
+
+enum LookbackPeriod
+    Auto = 'Auto (by Timeframe)'
+    Custom = 'Custom'
+
+const string lookbackPeriodTooltip = '''How far back each bar is compared. Its level, from 1 to 10, shows how it ranks among those previous bars: level 10 means it is among the 10% most volatile.
+
+Auto (by Timeframe) sets the period by the chart timeframe:
+- Under 5 minutes: 1 week
+- 5 minutes to under 1 hour: 1 month
+- 1 hour to under 1 day: 6 months
+- Days: 1 year
+- Weeks: 5 years
+- Months: 10 years
+It counts the bars the chart really has in that period, but never fewer than 50 or more than 2000. Where the chart has less history, as on recently listed symbols, levels start once there are 50 bars to compare with, and the lookback grows from there. The Data Window shows how many bars are in use.
+
+Custom takes the number of bars from Custom Lookback (Bars). Levels appear once there are that many bars to compare with.
+
+On intraday charts the busiest hours of every session rank high day after day, because they are routinely the most volatile.'''
+lookbackPeriod = input.enum(LookbackPeriod.Auto, title = 'Lookback Period', tooltip = lookbackPeriodTooltip, group = volatilityGroup, display = display.none)
+
+const string customLookbackTooltip = 'Previous bars each bar is compared with when Lookback Period is Custom. 252 is a year of daily stock bars.'
+customLookback = input.int(252, minval = 10, maxval = MAX_CUSTOM_LOOKBACK, title = 'Custom Lookback (Bars)', tooltip = customLookbackTooltip, active = lookbackPeriod == LookbackPeriod.Custom, group = volatilityGroup, display = display.none)
+
+const string highVolatilityThresholdTooltip = 'The dotted line in the pane. Bars that rise above it count as high volatility: they are highlighted and trigger the alerts. 6 means more volatile than 60% of the lookback, 8 means among the 20% most volatile.'
+highVolatilityThreshold = input.int(6, minval = 1, maxval = LEVELS_COUNT - 1, title = 'High Volatility Threshold', tooltip = highVolatilityThresholdTooltip, group = volatilityGroup, display = display.none)
+
+//---
+
+// Every measure is a share of the price
+float atrToPrice = normalizeByPrice(ta.atr(length), close)
+
+// Historical volatility, also known as close-to-close: sample standard deviation of log returns
+float sourceReturn = math.log(src / src[1])
+float historicalVolatility = ta.stdev(sourceReturn, length, false)
+
+// EWMA in the RiskMetrics style: exponentially weighted mean of squared returns, centered on zero
+float ewma = math.sqrt(ta.ema(sourceReturn * sourceReturn, length))
+
+float closeReturn = math.log(close / close[1])
+float overnightReturn = math.log(open / close[1])
+float openToClose = math.log(close / open)
+float highToLow = math.log(high / low)
+float highToOpen = math.log(high / open)
+float lowToOpen = math.log(low / open)
+
+float squaredOvernight = overnightReturn * overnightReturn
+float squaredRange = highToLow * highToLow
+float squaredOpenToClose = openToClose * openToClose
+
+// Never negative: the range always covers the open-to-close move, and the high and low bracket the open and close
+float garmanKlassTerm = HALF * squaredRange - GARMAN_KLASS_CLOSE_COEFFICIENT * squaredOpenToClose
+float rogersSatchellTerm = highToOpen * (highToOpen - openToClose) + lowToOpen * (lowToOpen - openToClose)
+float rogersSatchellVariance = ta.sma(rogersSatchellTerm, length)
+
+// Parkinson (1980): high-low range only
+float parkinson = math.sqrt(ta.sma(squaredRange, length) / PARKINSON_DIVISOR)
+
+// Garman-Klass (1980): high-low range plus open-to-close, gaps ignored
+float garmanKlass = math.sqrt(ta.sma(garmanKlassTerm, length))
+
+// Rogers-Satchell (1991): unbiased under a trend, gaps ignored
+float rogersSatchell = math.sqrt(rogersSatchellVariance)
+
+// Garman-Klass with Yang and Zhang's overnight term
+float garmanKlassYangZhang = math.sqrt(ta.sma(squaredOvernight + garmanKlassTerm, length))
+
+// Yang-Zhang (2000): overnight variance + weighted open-to-close variance + Rogers-Satchell. The square root of the
+// overnight variance alone is the Overnight estimator (Brooks et al., 2000). It is not a measure here, because markets
+// that trade around the clock have almost no gaps to rank.
+var float yangZhangK = YANG_ZHANG_WEIGHT_NUMERATOR / (YANG_ZHANG_WEIGHT_BASE + (length + 1) / (length - 1.0))
+float overnightVariance = ta.variance(overnightReturn, length, false)
+float openToCloseVariance = ta.variance(openToClose, length, false)
+float yangZhangVariance = overnightVariance + yangZhangK * openToCloseVariance + (1 - yangZhangK) * rogersSatchellVariance
+float yangZhang = math.sqrt(yangZhangVariance)
+
+// Logarithmic Garman-Klass (lgk, iVolatility): an exponential average of log variances, with lambda = 1 - lgkAlpha.
+// A length of 20 comes close to the lambda of 0.9049 they use. It forecasts from the previous bar and starts from the
+// close-to-close variance. It reads 15-25% below Garman-Klass-Yang-Zhang, which averages nearly the same bar terms,
+// because a mean of logs is a geometric mean.
+var float lgkAlpha = 2.0 / (length + 1)
+float lgkTerm = squaredOvernight + HALF * squaredRange - LOG_GARMAN_KLASS_CLOSE_COEFFICIENT * squaredOpenToClose
+float previousLgkTerm = lgkTerm[1]
+float lgkStartVariance = ta.variance(closeReturn, length, false)
+var float lgkLogVariance = na
+
+// A flat bar without a gap has no log, so it leaves the estimate where it was
+if na(lgkLogVariance)
+    lgkLogVariance := lgkStartVariance > 0 ? math.log(lgkStartVariance) : na
+else if previousLgkTerm > 0
+    lgkLogVariance += lgkAlpha * (math.log(previousLgkTerm) - lgkLogVariance)
+
+float logGarmanKlass = math.exp(lgkLogVariance / 2)
+
+float bollingerBandwidth = normalizeByPrice(ta.stdev(src, length), ta.sma(src, length))
+
+float mcNichollBasis = smoothMcNicholl(src, length)
+float mcNichollDeviation = smoothMcNicholl(math.abs(src - mcNichollBasis), length)
+float betterBollingerBandwidth = normalizeByPrice(mcNichollDeviation, mcNichollBasis)
+
+float firstQuartile = ta.percentile_nearest_rank(src, length, FIRST_QUARTILE_PERCENTILE)
+float median = ta.percentile_nearest_rank(src, length, MEDIAN_PERCENTILE)
+float thirdQuartile = ta.percentile_nearest_rank(src, length, THIRD_QUARTILE_PERCENTILE)
+float iqrBandwidth = normalizeByPrice(thirdQuartile - firstQuartile, median)
+
+// The section separators carry no measure and fall back to ATR %
+float measureValue = switch measure
+    Measure.BetterBollingerBandwidth => betterBollingerBandwidth
+    Measure.BollingerBandwidth => bollingerBandwidth
+    Measure.IqrBandwidth => iqrBandwidth
+    Measure.GarmanKlass => garmanKlass
+    Measure.Parkinson => parkinson
+    Measure.RogersSatchell => rogersSatchell
+    Measure.Ewma => ewma
+    Measure.GarmanKlassYangZhang => garmanKlassYangZhang
+    Measure.HistoricalVolatility => historicalVolatility
+    Measure.LogGarmanKlass => logGarmanKlass
+    Measure.YangZhang => yangZhang
+    => atrToPrice
+
+//---
+
+var bool isAutoLookback = lookbackPeriod == LookbackPeriod.Auto
+
+// 10 and 5 years include their leap days, so that monthly and weekly windows don't lose their first bar
+var int autoLookbackDays = switch
+    timeframe.ismonthly => 3653
+    timeframe.isweekly => 1826
+    timeframe.isdaily => 365
+    timeframe.in_seconds() >= timeframe.in_seconds('60') => 182
+    timeframe.in_seconds() >= timeframe.in_seconds('5') => 30
+    => 7
+int autoLookbackStart = time - autoLookbackDays * MS_PER_DAY
+
+// Opening times of the bars in the Auto lookback, this one included. Counting real bars gives every market its own
+// number: a year of days is about 252 bars on a stock and 365 on crypto.
+var int[] autoLookbackTimes = array.new<int>()
+
+if not na(measureValue)
+    autoLookbackTimes.push(time)
+
+while autoLookbackTimes.size() > MIN_AUTO_LOOKBACK + 1
+     and (autoLookbackTimes.first() < autoLookbackStart or autoLookbackTimes.size() > MAX_AUTO_LOOKBACK + 1)
+    autoLookbackTimes.shift()
+
+int lookbackBars = isAutoLookback ? math.max(autoLookbackTimes.size() - 1, 1) : customLookback
+
+// The Auto lookback changes from bar to bar, so Pine can't size the history of the measure on its own
+max_bars_back(measureValue, MAX_CUSTOM_LOOKBACK)
+
+// ta.percentrank counts na history as lower values, so a custom lookback has to be full of measured bars. The Auto
+// lookback holds only such bars, so it needs just enough of them. That way recently listed symbols get levels too.
+float rawPercentRank = ta.percentrank(measureValue, lookbackBars)
+bool isLookbackReady = isAutoLookback ? lookbackBars >= MIN_AUTO_LOOKBACK : not na(measureValue[customLookback])
+bool hasRank = not na(measureValue) and isLookbackReady
+// ta.percentrank also counts equal values as lower, which would rank a run of flat bars at the top. No volatility is
+// the lowest there can be, so it takes the bottom rank.
+float flatAwareRank = measureValue > MIN_VOLATILITY ? rawPercentRank : 0.0
+float percentRank = hasRank ? flatAwareRank : na
+
+int level = na(percentRank) ? 0 : math.max(1, math.ceil(percentRank * LEVELS_COUNT / PERCENT_SCALE))
+bool isHighVolatility = level > highVolatilityThreshold
+
+//---
+
+var color[] levelScale = buildLevelScale(palette = selectLevelPalette(paletteInput = levelPalette))
+var color[] levelColors = buildLevelColors(colorScale = levelScale)
+color levelColor = level > 0 ? levelColors.get(level - 1) : color(na)
+
+// 0 at the high volatility threshold, 1 at level 10
+var int highLevelsRange = LEVELS_COUNT - highVolatilityThreshold
+float highLevelShare = (level - highVolatilityThreshold) / float(highLevelsRange)
+var float transparencyRange = FAINTEST_HIGHLIGHT_TRANSPARENCY - highlightTransparency
+float levelTransparency = FAINTEST_HIGHLIGHT_TRANSPARENCY - transparencyRange * highLevelShare
+color highlightColor = isHighVolatility ? color.new(levelColor, levelTransparency) : na
+
+bgcolor(isMainChartHighlightEnabled ? highlightColor : na, title = 'Highlight on Main Chart', force_overlay = true)
+bgcolor(isPaneHighlightEnabled ? highlightColor : na, title = 'Highlight in Pane')
+
+//---
+
+// Invisible. They hold the pane between 0 and 10, whatever the mode and the levels on display.
+plot(0, title = 'Bottom Level', color = NONE_COLOR, editable = false, display = display.pane)
+plot(LEVELS_COUNT, title = 'Top Level', color = NONE_COLOR, editable = false, display = display.pane)
+
+int columnLevel = mode == Mode.Columns ? level : 0
+int stackedLevel = mode == Mode.StackedColumns ? level : 0
+
+plot(
+     columnLevel > 0 ? columnLevel : na
+     , title = 'Column'
+     , color = levelColor
+     , style = plot.style_columns
+     , editable = false
+     , display = display.pane
+     )
+
+// The percentile rank on the pane's scale, where level 7 covers 6 to 7. That way the area rises above the dotted line on
+// the same bars as the columns.
+float areaHeight = mode == Mode.Area ? percentRank * LEVELS_COUNT / PERCENT_SCALE : na
+color areaColor = na(areaHeight)
+     ? color(na)
+     : getScaleColor(colorScale = levelScale, scaleShare = percentRank / PERCENT_SCALE)
+plot(areaHeight, title = 'Area', color = areaColor, style = plot.style_area, editable = false, display = display.pane)
+
+// One block per level, each standing on the block below
+plot(stackedLevel >= 1 ? 1 : na, title = 'Block 1', color = levelColors.get(0), style = plot.style_columns, histbase = 0, editable = false, display = display.pane)
+plot(stackedLevel >= 2 ? 2 : na, title = 'Block 2', color = levelColors.get(1), style = plot.style_columns, histbase = 1, editable = false, display = display.pane)
+plot(stackedLevel >= 3 ? 3 : na, title = 'Block 3', color = levelColors.get(2), style = plot.style_columns, histbase = 2, editable = false, display = display.pane)
+plot(stackedLevel >= 4 ? 4 : na, title = 'Block 4', color = levelColors.get(3), style = plot.style_columns, histbase = 3, editable = false, display = display.pane)
+plot(stackedLevel >= 5 ? 5 : na, title = 'Block 5', color = levelColors.get(4), style = plot.style_columns, histbase = 4, editable = false, display = display.pane)
+plot(stackedLevel >= 6 ? 6 : na, title = 'Block 6', color = levelColors.get(5), style = plot.style_columns, histbase = 5, editable = false, display = display.pane)
+plot(stackedLevel >= 7 ? 7 : na, title = 'Block 7', color = levelColors.get(6), style = plot.style_columns, histbase = 6, editable = false, display = display.pane)
+plot(stackedLevel >= 8 ? 8 : na, title = 'Block 8', color = levelColors.get(7), style = plot.style_columns, histbase = 7, editable = false, display = display.pane)
+plot(stackedLevel >= 9 ? 9 : na, title = 'Block 9', color = levelColors.get(8), style = plot.style_columns, histbase = 8, editable = false, display = display.pane)
+plot(stackedLevel >= 10 ? 10 : na, title = 'Block 10', color = levelColors.get(9), style = plot.style_columns, histbase = 9, editable = false, display = display.pane)
+
+// Only high volatility bars rise above it, in every mode
+hline(highVolatilityThreshold, title = 'High Volatility Threshold', color = chart.fg_color, linestyle = hline.style_dotted)
+
+// The level as a number, for the status line, the price scale and the Data Window
+plot(level > 0 ? level : na, title = 'Volatility Level', color = levelColor, display = display.all - display.pane)
+plot(percentRank, title = 'Percentile Rank', color = color.gray, precision = 1, display = display.data_window)
+plot(
+     PERCENT_SCALE * measureValue
+     , title = 'Volatility (%)'
+     , color = color.gray
+     , precision = 4
+     , display = display.data_window
+     )
+plot(lookbackBars, title = 'Lookback (Bars)', color = color.gray, display = display.data_window)
+
+//---
+
+bool isHighVolatilityStart = isHighVolatility and not isHighVolatility[1]
+bool isHighVolatilityEnd = not isHighVolatility and isHighVolatility[1]
+
+alertcondition(
+     isHighVolatilityStart
+     , title = 'High Volatility Starts'
+     , message = '{{ticker}}: Volatility Percentile reached the high volatility levels'
+     )
+
+alertcondition(
+     isHighVolatilityEnd
+     , title = 'High Volatility Ends'
+     , message = '{{ticker}}: Volatility Percentile left the high volatility levels'
+     )
+
+// Alert messages can't change with the direction of the switch, so this one carries the level instead
+alertcondition(
+     isHighVolatilityStart or isHighVolatilityEnd
+     , title = 'Volatility Regime Switch'
+     , message = '{{ticker}}: Volatility regime switched, the level is now {{plot("Volatility Level")}} of 10'
+     )
