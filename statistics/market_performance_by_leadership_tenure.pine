@@ -1,0 +1,1587 @@
+// Copyright (c) 2026-present, Alex Orekhov (everget)
+// This script may be freely distributed under the terms of the GPL-3.0 license.
+//@version=6
+const int MAX_OBJECTS_COUNT = 500
+indicator(
+     'Market Performance by Leadership Tenure'
+     , max_labels_count = MAX_OBJECTS_COUNT
+     , max_boxes_count = MAX_OBJECTS_COUNT
+     )
+
+//---
+
+const int PERCENT = 100
+const int MS_PER_SECOND = 1000
+const int MS_PER_DAY = 24 * 60 * 60 * MS_PER_SECOND
+const float DAYS_PER_YEAR = 365.25
+const float MS_PER_YEAR = MS_PER_DAY * DAYS_PER_YEAR
+
+// One term of office and the chart's performance over it; the measured fields stay na until a bar falls inside
+type Tenure
+    string name
+    string shortName
+    int startTime
+    int endTime
+    int firstBarTime
+    int lastBarTime
+    int baseTime
+    int lastTime
+    float basePrice
+    float lastPrice
+    float peakPrice
+    float maxDrawdown
+    bool isPartial = false
+
+method recordBar(Tenure this, float previousClose, int previousCloseTime, int partialToleranceMs) =>
+    if na(this.firstBarTime)
+        // The close before the tenure prices its start, so consecutive tenures chain without gaps
+        bool hasPreviousBar = not na(previousClose)
+        this.firstBarTime := time
+        this.basePrice := hasPreviousBar ? previousClose : open
+        this.baseTime := hasPreviousBar ? previousCloseTime : time
+        this.peakPrice := this.basePrice
+        this.maxDrawdown := 0.0
+        this.isPartial := not hasPreviousBar and this.startTime < time - partialToleranceMs
+    this.lastBarTime := time
+    // The live bar's close time is still ahead
+    this.lastTime := math.min(nz(time_close, time), timenow)
+    this.lastPrice := close
+    this.peakPrice := math.max(this.peakPrice, close)
+    if this.peakPrice > 0
+        this.maxDrawdown := math.min(this.maxDrawdown, PERCENT * (close / this.peakPrice - 1))
+    int(na)
+
+method isMeasured(Tenure this) =>
+    not na(this.firstBarTime)
+
+method measuredYears(Tenure this) =>
+    (this.lastTime - this.baseTime) / MS_PER_YEAR
+
+// The GIPS standards forbid annualizing periods under a year, see provision 2.A.12:
+// https://www.gipsstandards.org/wp-content/uploads/2021/03/2020_gips_standards_firms.pdf#page=27
+// Weekends and holidays can leave a full year between two closes a few days short of 365
+const int MIN_DAYS_TO_ANNUALIZE = 362
+
+method isUnderYear(Tenure this) =>
+    this.lastTime - this.baseTime < MIN_DAYS_TO_ANNUALIZE * MS_PER_DAY
+
+method percentReturn(Tenure this) =>
+    this.basePrice > 0 ? PERCENT * (this.lastPrice / this.basePrice - 1) : na
+
+method annualizedReturn(Tenure this) =>
+    float years = this.measuredYears()
+    float growth = this.basePrice > 0 ? this.lastPrice / this.basePrice : na
+    years > 0 and growth > 0 ? PERCENT * (math.pow(growth, 1 / years) - 1) : na
+
+formatPercent(float value) =>
+    na(value) ? 'n/a' : (value > 0 ? '+' : '') + str.tostring(value, '#,##0.0') + '%'
+
+formatDate(int unixTime) =>
+    str.format_time(unixTime, 'yyyy-MM-dd', syminfo.timezone)
+
+method describe(Tenure this) =>
+    float years = this.measuredYears()
+    string officeTerm = formatDate(this.startTime) + ' to ' + (na(this.endTime) ? 'present' : formatDate(this.endTime))
+    string measuredSpan = formatDate(this.baseTime) + ' to ' + formatDate(this.lastTime) + ', ' + str.tostring(years, '#,##0.0') + ' years'
+    string annualized = this.isUnderYear() ? 'not annualized under a year' : formatPercent(this.annualizedReturn())
+    string description = this.name
+         + '\nIn office: ' + officeTerm
+         + '\nMeasured: ' + measuredSpan
+         + '\nReturn: ' + formatPercent(this.percentReturn())
+         + '\nAnnualized return (CAGR): ' + annualized
+         + '\nMax drawdown: ' + formatPercent(this.maxDrawdown)
+    this.isPartial ? description + '\nPartial: the chart history starts after this tenure began' : description
+
+const string FIELD_SEPARATOR = '|'
+const string DATE_SEPARATOR = '-'
+const string VACANCY_MARK = '-'
+const string ACTING_MARK = '(acting)'
+const string INTERIM_MARK = '(interim)'
+
+// The leading zeros are required, since the lines are sorted as text
+const string DATE_PATTERN = '^\\d{4}-\\d{2}-\\d{2}$'
+
+// 'YYYY-MM-DD' as midnight of that day in the exchange time zone, or na
+parseDate(string dateText) =>
+    string isoDate = str.match(str.trim(dateText), DATE_PATTERN)
+    int result = na
+    if isoDate != ''
+        array<string> parts = str.split(isoDate, DATE_SEPARATOR)
+        int yearValue = int(str.tonumber(parts.get(0)))
+        int monthValue = int(str.tonumber(parts.get(1)))
+        int dayValue = int(str.tonumber(parts.get(2)))
+        bool isValidMonth = monthValue >= 1 and monthValue <= 12
+        bool isValidDay = dayValue >= 1 and dayValue <= 31
+        if isValidMonth and isValidDay
+            result := timestamp(yearValue, monthValue, dayValue, 0, 0, 0)
+    result
+
+// The last word of the name, not counting marks in parentheses such as (acting)
+deriveShortName(string name) =>
+    string shortName = name
+    for word in str.split(name, ' ')
+        if word != '' and not str.startswith(word, '(')
+            shortName := word
+    shortName
+
+// Fills tenures from one line per tenure and returns how many non-empty lines could not be read
+parseTenures(array<Tenure> tenures, string data, bool isActingIncluded) =>
+    array<string> rows = array.new<string>()
+    for row in str.split(data, '\n')
+        string trimmedRow = str.trim(row)
+        if trimmedRow != ''
+            rows.push(trimmedRow)
+    // Every line starts with an ISO date, so text order is chronological order
+    rows.sort(order.ascending)
+    int skippedLines = 0
+    for row in rows
+        array<string> fields = str.split(row, FIELD_SEPARATOR)
+        int startTime = parseDate(fields.get(0))
+        string name = fields.size() > 1 ? str.trim(fields.get(1)) : ''
+        if na(startTime) or name == ''
+            skippedLines += 1
+            continue
+        if tenures.size() > 0
+            Tenure previous = tenures.last()
+            if na(previous.endTime)
+                previous.endTime := startTime
+                // Two lines with the same date leave the first one no time in office
+                if previous.startTime >= startTime
+                    tenures.pop()
+        string lowercaseName = str.lower(name)
+        bool isActing = str.contains(lowercaseName, ACTING_MARK) or str.contains(lowercaseName, INTERIM_MARK)
+        if name != VACANCY_MARK and (isActingIncluded or not isActing)
+            string shortName = fields.size() > 2 ? str.trim(fields.get(2)) : ''
+            tenures.push(Tenure.new(
+                 name = name
+                 , shortName = shortName != '' ? shortName : deriveShortName(name)
+                 , startTime = startTime
+                 ))
+    skippedLines
+
+// 0, 1, ..., count - 1 for a count of at least 1
+createSequence(int count) =>
+    array<int> sequence = array.new<int>()
+    for i = 0 to count - 1
+        sequence.push(i)
+    sequence
+
+//---
+
+// Tenure lists, one line per tenure: start date | full name | short name for labels.
+// A tenure ends where the next one starts, and a hyphen in place of a name leaves the office vacant from that date.
+// (acting) and (interim) mark leaders who served while the office was vacant.
+// Terms follow the official record: a suspended leader holds office until removed, and someone who acted before
+// taking the office for good is listed from the first day of acting. Vacancies shorter than a month are not marked.
+// Compiled from Wikipedia and Wikidata on 2026-10-24, with RBA annual reports and Bank of Canada archives.
+// Current leaders last checked on 2026-12-22. A line with a future date stays hidden until a bar reaches that date.
+
+const string ARGENTINA_PRESIDENTS = '''
+1983-12-10 | Raúl Alfonsín | Alfonsín
+1989-07-08 | Carlos Menem | Menem
+1999-12-10 | Fernando de la Rúa | de la Rúa
+2001-12-21 | Ramón Puerta (acting) | Puerta
+2001-12-23 | Adolfo Rodríguez Saá (interim) | Rodríguez Saá
+2001-12-30 | Eduardo Camaño (acting) | Camaño
+2002-01-02 | Eduardo Duhalde | Duhalde
+2003-05-25 | Néstor Kirchner | N. Kirchner
+2007-12-10 | Cristina Fernández de Kirchner | C. Kirchner
+2015-12-10 | Mauricio Macri | Macri
+2019-12-10 | Alberto Fernández | A. Fernández
+2023-12-10 | Javier Milei | Milei'''
+
+const string AUSTRALIA_PRIME_MINISTERS = '''
+1901-01-01 | Edmund Barton | Barton
+1903-09-24 | Alfred Deakin | Deakin
+1904-04-27 | Chris Watson | Watson
+1904-08-18 | George Reid | Reid
+1905-07-05 | Alfred Deakin | Deakin
+1908-11-13 | Andrew Fisher | Fisher
+1909-06-02 | Alfred Deakin | Deakin
+1910-04-29 | Andrew Fisher | Fisher
+1913-06-24 | Joseph Cook | Cook
+1914-09-17 | Andrew Fisher | Fisher
+1915-10-27 | Billy Hughes | Hughes
+1923-02-09 | Stanley Bruce | Bruce
+1929-10-22 | James Scullin | Scullin
+1932-01-06 | Joseph Lyons | Lyons
+1939-04-07 | Earle Page | Page
+1939-04-26 | Robert Menzies | Menzies
+1941-08-29 | Arthur Fadden | Fadden
+1941-10-07 | John Curtin | Curtin
+1945-07-06 | Frank Forde | Forde
+1945-07-13 | Ben Chifley | Chifley
+1949-12-19 | Robert Menzies | Menzies
+1966-01-26 | Harold Holt | Holt
+1967-12-19 | John McEwen | McEwen
+1968-01-10 | John Gorton | Gorton
+1971-03-10 | William McMahon | McMahon
+1972-12-05 | Gough Whitlam | Whitlam
+1975-11-11 | Malcolm Fraser | Fraser
+1983-03-11 | Bob Hawke | Hawke
+1991-12-20 | Paul Keating | Keating
+1996-03-11 | John Howard | Howard
+2007-12-03 | Kevin Rudd | Rudd
+2010-06-24 | Julia Gillard | Gillard
+2013-06-27 | Kevin Rudd | Rudd
+2013-09-18 | Tony Abbott | Abbott
+2015-09-15 | Malcolm Turnbull | Turnbull
+2018-08-24 | Scott Morrison | Morrison
+2022-05-23 | Anthony Albanese | Albanese'''
+
+const string BRAZIL_PRESIDENTS = '''
+1985-03-15 | José Sarney | Sarney
+1990-03-15 | Fernando Collor | Collor
+1992-12-29 | Itamar Franco | Itamar
+1995-01-01 | Fernando Henrique Cardoso | Cardoso
+2003-01-01 | Luiz Inácio Lula da Silva | Lula
+2011-01-01 | Dilma Rousseff | Rousseff
+2016-08-31 | Michel Temer | Temer
+2019-01-01 | Jair Bolsonaro | Bolsonaro
+2023-01-01 | Luiz Inácio Lula da Silva | Lula'''
+
+const string CANADA_PRIME_MINISTERS = '''
+1896-07-11 | Wilfrid Laurier | Laurier
+1911-10-10 | Robert Borden | Borden
+1920-07-10 | Arthur Meighen | Meighen
+1921-12-29 | William Lyon Mackenzie King | King
+1926-06-29 | Arthur Meighen | Meighen
+1926-09-25 | William Lyon Mackenzie King | King
+1930-08-07 | R. B. Bennett | Bennett
+1935-10-23 | William Lyon Mackenzie King | King
+1948-11-15 | Louis St. Laurent | St. Laurent
+1957-06-21 | John Diefenbaker | Diefenbaker
+1963-04-22 | Lester B. Pearson | Pearson
+1968-04-20 | Pierre Trudeau | P. Trudeau
+1979-06-04 | Joe Clark | Clark
+1980-03-03 | Pierre Trudeau | P. Trudeau
+1984-06-30 | John Turner | Turner
+1984-09-17 | Brian Mulroney | Mulroney
+1993-06-25 | Kim Campbell | Campbell
+1993-11-04 | Jean Chrétien | Chrétien
+2003-12-12 | Paul Martin | Martin
+2006-02-06 | Stephen Harper | Harper
+2015-11-04 | Justin Trudeau | J. Trudeau
+2025-03-14 | Mark Carney | Carney'''
+
+// Heads of state: Chairman until the post was abolished in 1975, President since it was restored in 1983
+const string CHINA_PRESIDENTS = '''
+1949-10-01 | Mao Zedong | Mao Zedong
+1959-04-27 | Liu Shaoqi | Liu Shaoqi
+1968-10-31 | Soong Ching-ling (acting) | Soong Ching-ling
+1972-02-24 | Dong Biwu (acting) | Dong Biwu
+1975-01-17 | -
+1983-06-18 | Li Xiannian | Li Xiannian
+1988-04-08 | Yang Shangkun | Yang Shangkun
+1993-03-27 | Jiang Zemin | Jiang Zemin
+2003-03-15 | Hu Jintao | Hu Jintao
+2013-03-14 | Xi Jinping | Xi Jinping'''
+
+const string CHINA_PREMIERS = '''
+1949-10-01 | Zhou Enlai | Zhou Enlai
+1976-02-04 | Hua Guofeng | Hua Guofeng
+1980-09-10 | Zhao Ziyang | Zhao Ziyang
+1987-11-24 | Li Peng | Li Peng
+1998-03-17 | Zhu Rongji | Zhu Rongji
+2003-03-16 | Wen Jiabao | Wen Jiabao
+2013-03-15 | Li Keqiang | Li Keqiang
+2023-03-11 | Li Qiang | Li Qiang'''
+
+const string FRANCE_PRESIDENTS = '''
+1959-01-08 | Charles de Gaulle | de Gaulle
+1969-04-28 | Alain Poher (interim) | Poher
+1969-06-20 | Georges Pompidou | Pompidou
+1974-04-02 | Alain Poher (interim) | Poher
+1974-05-27 | Valéry Giscard d'Estaing | Giscard d'Estaing
+1981-05-21 | François Mitterrand | Mitterrand
+1995-05-17 | Jacques Chirac | Chirac
+2007-05-16 | Nicolas Sarkozy | Sarkozy
+2012-05-15 | François Hollande | Hollande
+2017-05-14 | Emmanuel Macron | Macron'''
+
+const string FRANCE_PRIME_MINISTERS = '''
+1959-01-08 | Michel Debré | Debré
+1962-04-14 | Georges Pompidou | Pompidou
+1968-07-10 | Maurice Couve de Murville | Couve de Murville
+1969-06-20 | Jacques Chaban-Delmas | Chaban-Delmas
+1972-07-05 | Pierre Messmer | Messmer
+1974-05-27 | Jacques Chirac | Chirac
+1976-08-25 | Raymond Barre | Barre
+1981-05-21 | Pierre Mauroy | Mauroy
+1984-07-17 | Laurent Fabius | Fabius
+1986-03-20 | Jacques Chirac | Chirac
+1988-05-10 | Michel Rocard | Rocard
+1991-05-15 | Édith Cresson | Cresson
+1992-04-02 | Pierre Bérégovoy | Bérégovoy
+1993-03-29 | Édouard Balladur | Balladur
+1995-05-17 | Alain Juppé | Juppé
+1997-06-02 | Lionel Jospin | Jospin
+2002-05-06 | Jean-Pierre Raffarin | Raffarin
+2005-05-31 | Dominique de Villepin | de Villepin
+2007-05-17 | François Fillon | Fillon
+2012-05-15 | Jean-Marc Ayrault | Ayrault
+2014-03-31 | Manuel Valls | Valls
+2016-12-06 | Bernard Cazeneuve | Cazeneuve
+2017-05-15 | Édouard Philippe | Philippe
+2020-07-03 | Jean Castex | Castex
+2022-05-16 | Élisabeth Borne | Borne
+2024-01-09 | Gabriel Attal | Attal
+2024-09-05 | Michel Barnier | Barnier
+2024-12-13 | François Bayrou | Bayrou
+2025-09-09 | Sébastien Lecornu | Lecornu'''
+
+const string GERMANY_CHANCELLORS = '''
+1949-09-15 | Konrad Adenauer | Adenauer
+1963-10-16 | Ludwig Erhard | Erhard
+1966-12-01 | Kurt Georg Kiesinger | Kiesinger
+1969-10-21 | Willy Brandt | Brandt
+1974-05-07 | Walter Scheel (acting) | Scheel
+1974-05-16 | Helmut Schmidt | Schmidt
+1982-10-01 | Helmut Kohl | Kohl
+1998-10-27 | Gerhard Schröder | Schröder
+2005-11-22 | Angela Merkel | Merkel
+2021-12-08 | Olaf Scholz | Scholz
+2025-05-06 | Friedrich Merz | Merz'''
+
+const string INDIA_PRIME_MINISTERS = '''
+1947-08-15 | Jawaharlal Nehru | Nehru
+1964-05-27 | Gulzarilal Nanda (acting) | Nanda
+1964-06-09 | Lal Bahadur Shastri | Shastri
+1966-01-11 | Gulzarilal Nanda (acting) | Nanda
+1966-01-24 | Indira Gandhi | I. Gandhi
+1977-03-24 | Morarji Desai | Desai
+1979-07-28 | Charan Singh | C. Singh
+1980-01-14 | Indira Gandhi | I. Gandhi
+1984-10-31 | Rajiv Gandhi | R. Gandhi
+1989-12-02 | V. P. Singh | V. P. Singh
+1990-11-10 | Chandra Shekhar | Chandra Shekhar
+1991-06-21 | P. V. Narasimha Rao | Narasimha Rao
+1996-05-16 | Atal Bihari Vajpayee | Vajpayee
+1996-06-01 | H. D. Deve Gowda | Deve Gowda
+1997-04-21 | Inder Kumar Gujral | Gujral
+1998-03-19 | Atal Bihari Vajpayee | Vajpayee
+2004-05-22 | Manmohan Singh | M. Singh
+2014-05-26 | Narendra Modi | Modi'''
+
+const string INDONESIA_PRESIDENTS = '''
+1945-08-18 | Sukarno | Sukarno
+1967-03-12 | Suharto | Suharto
+1998-05-21 | B. J. Habibie | Habibie
+1999-10-20 | Abdurrahman Wahid | Wahid
+2001-07-23 | Megawati Sukarnoputri | Megawati
+2004-10-20 | Susilo Bambang Yudhoyono | Yudhoyono
+2014-10-20 | Joko Widodo | Widodo
+2024-10-20 | Prabowo Subianto | Prabowo'''
+
+const string ITALY_PRIME_MINISTERS = '''
+1945-12-10 | Alcide De Gasperi | De Gasperi
+1953-08-17 | Giuseppe Pella | Pella
+1954-01-19 | Amintore Fanfani | Fanfani
+1954-02-10 | Mario Scelba | Scelba
+1955-07-06 | Antonio Segni | Segni
+1957-05-20 | Adone Zoli | Zoli
+1958-07-02 | Amintore Fanfani | Fanfani
+1959-02-16 | Antonio Segni | Segni
+1960-03-26 | Fernando Tambroni | Tambroni
+1960-07-27 | Amintore Fanfani | Fanfani
+1963-06-22 | Giovanni Leone | Leone
+1963-12-05 | Aldo Moro | Moro
+1968-06-25 | Giovanni Leone | Leone
+1968-12-13 | Mariano Rumor | Rumor
+1970-08-06 | Emilio Colombo | Colombo
+1972-02-18 | Giulio Andreotti | Andreotti
+1973-07-08 | Mariano Rumor | Rumor
+1974-11-23 | Aldo Moro | Moro
+1976-07-30 | Giulio Andreotti | Andreotti
+1979-08-05 | Francesco Cossiga | Cossiga
+1980-10-18 | Arnaldo Forlani | Forlani
+1981-06-28 | Giovanni Spadolini | Spadolini
+1982-12-01 | Amintore Fanfani | Fanfani
+1983-08-04 | Bettino Craxi | Craxi
+1987-04-18 | Amintore Fanfani | Fanfani
+1987-07-29 | Giovanni Goria | Goria
+1988-04-13 | Ciriaco De Mita | De Mita
+1989-07-23 | Giulio Andreotti | Andreotti
+1992-06-28 | Giuliano Amato | Amato
+1993-04-28 | Carlo Azeglio Ciampi | Ciampi
+1994-05-11 | Silvio Berlusconi | Berlusconi
+1995-01-17 | Lamberto Dini | Dini
+1996-05-18 | Romano Prodi | Prodi
+1998-10-21 | Massimo D'Alema | D'Alema
+2000-04-26 | Giuliano Amato | Amato
+2001-06-11 | Silvio Berlusconi | Berlusconi
+2006-05-17 | Romano Prodi | Prodi
+2008-05-08 | Silvio Berlusconi | Berlusconi
+2011-11-16 | Mario Monti | Monti
+2013-04-28 | Enrico Letta | Letta
+2014-02-22 | Matteo Renzi | Renzi
+2016-12-12 | Paolo Gentiloni | Gentiloni
+2018-06-01 | Giuseppe Conte | Conte
+2021-02-13 | Mario Draghi | Draghi
+2022-10-22 | Giorgia Meloni | Meloni'''
+
+const string JAPAN_PRIME_MINISTERS = '''
+1945-08-17 | Naruhiko Higashikuni | Higashikuni
+1945-10-09 | Kijūrō Shidehara | Shidehara
+1946-05-22 | Shigeru Yoshida | Yoshida
+1947-05-24 | Tetsu Katayama | Katayama
+1948-03-10 | Hitoshi Ashida | Ashida
+1948-10-15 | Shigeru Yoshida | Yoshida
+1954-12-10 | Ichirō Hatoyama | I. Hatoyama
+1956-12-23 | Tanzan Ishibashi | Ishibashi
+1957-02-25 | Nobusuke Kishi | Kishi
+1960-07-19 | Hayato Ikeda | Ikeda
+1964-11-09 | Eisaku Satō | Satō
+1972-07-07 | Kakuei Tanaka | Tanaka
+1974-12-09 | Takeo Miki | Miki
+1976-12-24 | Takeo Fukuda | T. Fukuda
+1978-12-07 | Masayoshi Ōhira | Ōhira
+1980-06-12 | Masayoshi Ito (acting) | Ito
+1980-07-17 | Zenkō Suzuki | Suzuki
+1982-11-27 | Yasuhiro Nakasone | Nakasone
+1987-11-06 | Noboru Takeshita | Takeshita
+1989-06-03 | Sōsuke Uno | Uno
+1989-08-10 | Toshiki Kaifu | Kaifu
+1991-11-05 | Kiichi Miyazawa | Miyazawa
+1993-08-09 | Morihiro Hosokawa | Hosokawa
+1994-04-28 | Tsutomu Hata | Hata
+1994-06-30 | Tomiichi Murayama | Murayama
+1996-01-11 | Ryutaro Hashimoto | Hashimoto
+1998-07-30 | Keizō Obuchi | Obuchi
+2000-04-03 | Mikio Aoki (acting) | Aoki
+2000-04-05 | Yoshirō Mori | Mori
+2001-04-26 | Junichiro Koizumi | Koizumi
+2006-09-26 | Shinzo Abe | Abe
+2007-09-26 | Yasuo Fukuda | Y. Fukuda
+2008-09-24 | Tarō Asō | Asō
+2009-09-16 | Yukio Hatoyama | Y. Hatoyama
+2010-06-08 | Naoto Kan | Kan
+2011-09-02 | Yoshihiko Noda | Noda
+2012-12-26 | Shinzo Abe | Abe
+2020-09-16 | Yoshihide Suga | Suga
+2021-10-04 | Fumio Kishida | Kishida
+2024-10-01 | Shigeru Ishiba | Ishiba
+2025-10-21 | Sanae Takaichi | Takaichi'''
+
+const string MEXICO_PRESIDENTS = '''
+1934-12-01 | Lázaro Cárdenas | Cárdenas
+1940-12-01 | Manuel Ávila Camacho | Ávila Camacho
+1946-12-01 | Miguel Alemán Valdés | Alemán
+1952-12-01 | Adolfo Ruiz Cortines | Ruiz Cortines
+1958-12-01 | Adolfo López Mateos | López Mateos
+1964-12-01 | Gustavo Díaz Ordaz | Díaz Ordaz
+1970-12-01 | Luis Echeverría | Echeverría
+1976-12-01 | José López Portillo | López Portillo
+1982-12-01 | Miguel de la Madrid | de la Madrid
+1988-12-01 | Carlos Salinas de Gortari | Salinas
+1994-12-01 | Ernesto Zedillo | Zedillo
+2000-12-01 | Vicente Fox | Fox
+2006-12-01 | Felipe Calderón | Calderón
+2012-12-01 | Enrique Peña Nieto | Peña Nieto
+2018-12-01 | Andrés Manuel López Obrador | López Obrador
+2024-10-01 | Claudia Sheinbaum | Sheinbaum'''
+
+const string SOUTH_AFRICA_PRESIDENTS = '''
+1994-05-10 | Nelson Mandela | Mandela
+1999-06-14 | Thabo Mbeki | Mbeki
+2008-09-25 | Kgalema Motlanthe | Motlanthe
+2009-05-09 | Jacob Zuma | Zuma
+2018-02-15 | Cyril Ramaphosa | Ramaphosa'''
+
+const string SOUTH_KOREA_PRESIDENTS = '''
+1948-07-24 | Syngman Rhee | Syngman Rhee
+1960-04-27 | Ho Chong (acting) | Ho Chong
+1960-06-16 | Kwak Sang-hoon (acting) | Kwak Sang-hoon
+1960-06-23 | Ho Chong (acting) | Ho Chong
+1960-08-08 | Baek Nak-jun (acting) | Baek Nak-jun
+1960-08-13 | Yun Po-sun | Yun Po-sun
+1962-03-24 | Park Chung Hee | Park Chung Hee
+1979-10-26 | Choi Kyu-hah | Choi Kyu-hah
+1980-08-16 | Park Choong-hoon (acting) | Park Choong-hoon
+1980-09-01 | Chun Doo-hwan | Chun Doo-hwan
+1988-02-25 | Roh Tae-woo | Roh Tae-woo
+1993-02-25 | Kim Young-sam | Kim Young-sam
+1998-02-25 | Kim Dae-jung | Kim Dae-jung
+2003-02-25 | Roh Moo-hyun | Roh Moo-hyun
+2008-02-25 | Lee Myung-bak | Lee Myung-bak
+2013-02-25 | Park Geun-hye | Park Geun-hye
+2017-03-10 | Hwang Kyo-ahn (acting) | Hwang Kyo-ahn
+2017-05-10 | Moon Jae-in | Moon Jae-in
+2022-05-10 | Yoon Suk Yeol | Yoon Suk Yeol
+2025-04-04 | Han Duck-soo (acting) | Han Duck-soo
+2025-05-02 | Lee Ju-ho (acting) | Lee Ju-ho
+2025-06-04 | Lee Jae Myung | Lee Jae Myung'''
+
+const string TURKEY_PRESIDENTS = '''
+1923-10-29 | Mustafa Kemal Atatürk | Atatürk
+1938-11-10 | Abdülhalik Renda (acting) | Renda
+1938-11-11 | İsmet İnönü | İnönü
+1950-05-22 | Celâl Bayar | Bayar
+1960-05-27 | Cemal Gürsel | Gürsel
+1966-03-28 | Cevdet Sunay | Sunay
+1973-03-28 | Tekin Arıburun (acting) | Arıburun
+1973-04-06 | Fahri Korutürk | Korutürk
+1980-04-06 | İhsan Sabri Çağlayangil (acting) | Çağlayangil
+1980-09-12 | Kenan Evren | Evren
+1989-11-09 | Turgut Özal | Özal
+1993-04-17 | Hüsamettin Cindoruk (acting) | Cindoruk
+1993-05-16 | Süleyman Demirel | Demirel
+2000-05-16 | Ahmet Necdet Sezer | Sezer
+2007-08-28 | Abdullah Gül | Gül
+2014-08-28 | Recep Tayyip Erdoğan | Erdoğan'''
+
+// The office was abolished when the presidential system took effect in 2018
+const string TURKEY_PRIME_MINISTERS = '''
+1923-10-30 | İsmet İnönü | İnönü
+1924-11-22 | Fethi Okyar | Okyar
+1925-03-06 | İsmet İnönü | İnönü
+1937-11-01 | Celâl Bayar | Bayar
+1939-01-25 | Refik Saydam | Saydam
+1942-07-08 | Şükrü Saracoğlu | Saracoğlu
+1946-08-07 | Recep Peker | Peker
+1947-09-09 | Hasan Saka | Saka
+1949-01-16 | Şemsettin Günaltay | Günaltay
+1950-05-22 | Adnan Menderes | Menderes
+1960-05-27 | Cemal Gürsel | Gürsel
+1961-10-27 | İsmet İnönü | İnönü
+1965-02-20 | Suat Hayri Ürgüplü | Ürgüplü
+1965-10-27 | Süleyman Demirel | Demirel
+1971-03-26 | Nihat Erim | Erim
+1972-04-17 | Ferit Melen | Melen
+1973-04-15 | Naim Talu | Talu
+1974-01-25 | Bülent Ecevit | Ecevit
+1974-11-17 | Sadi Irmak | Irmak
+1975-03-31 | Süleyman Demirel | Demirel
+1977-06-21 | Bülent Ecevit | Ecevit
+1977-07-21 | Süleyman Demirel | Demirel
+1978-01-05 | Bülent Ecevit | Ecevit
+1979-11-12 | Süleyman Demirel | Demirel
+1980-09-21 | Bülend Ulusu | Ulusu
+1983-12-13 | Turgut Özal | Özal
+1989-11-09 | Yıldırım Akbulut | Akbulut
+1991-06-23 | Mesut Yılmaz | Yılmaz
+1991-11-20 | Süleyman Demirel | Demirel
+1993-05-16 | Erdal İnönü (acting) | E. İnönü
+1993-06-25 | Tansu Çiller | Çiller
+1996-03-06 | Mesut Yılmaz | Yılmaz
+1996-06-28 | Necmettin Erbakan | Erbakan
+1997-06-30 | Mesut Yılmaz | Yılmaz
+1999-01-11 | Bülent Ecevit | Ecevit
+2002-11-18 | Abdullah Gül | Gül
+2003-03-14 | Recep Tayyip Erdoğan | Erdoğan
+2014-08-29 | Ahmet Davutoğlu | Davutoğlu
+2016-05-24 | Binali Yıldırım | Yıldırım
+2018-07-09 | -'''
+
+const string UK_PRIME_MINISTERS = '''
+1895-06-25 | Lord Salisbury | Salisbury
+1902-07-12 | Arthur Balfour | Balfour
+1905-12-05 | Henry Campbell-Bannerman | Campbell-Bannerman
+1908-04-08 | H. H. Asquith | Asquith
+1916-12-06 | David Lloyd George | Lloyd George
+1922-10-23 | Bonar Law | Bonar Law
+1923-05-22 | Stanley Baldwin | Baldwin
+1924-01-22 | Ramsay MacDonald | MacDonald
+1924-11-04 | Stanley Baldwin | Baldwin
+1929-06-05 | Ramsay MacDonald | MacDonald
+1935-06-07 | Stanley Baldwin | Baldwin
+1937-05-28 | Neville Chamberlain | Chamberlain
+1940-05-10 | Winston Churchill | Churchill
+1945-07-26 | Clement Attlee | Attlee
+1951-10-26 | Winston Churchill | Churchill
+1955-04-06 | Anthony Eden | Eden
+1957-01-10 | Harold Macmillan | Macmillan
+1963-10-19 | Alec Douglas-Home | Douglas-Home
+1964-10-16 | Harold Wilson | Wilson
+1970-06-19 | Edward Heath | Heath
+1974-03-04 | Harold Wilson | Wilson
+1976-04-05 | James Callaghan | Callaghan
+1979-05-04 | Margaret Thatcher | Thatcher
+1990-11-28 | John Major | Major
+1997-05-02 | Tony Blair | Blair
+2007-06-27 | Gordon Brown | Brown
+2010-05-11 | David Cameron | Cameron
+2016-07-13 | Theresa May | May
+2019-07-24 | Boris Johnson | Johnson
+2022-09-06 | Liz Truss | Truss
+2022-10-25 | Rishi Sunak | Sunak
+2024-07-05 | Keir Starmer | Starmer
+2026-07-20 | Andy Burnham | Burnham'''
+
+// The range of the original Presidents Performance script
+const string US_PRESIDENTS = '''
+1893-03-04 | Grover Cleveland | Cleveland
+1897-03-04 | William McKinley | McKinley
+1901-09-14 | Theodore Roosevelt | T. Roosevelt
+1909-03-04 | William Howard Taft | Taft
+1913-03-04 | Woodrow Wilson | Wilson
+1921-03-04 | Warren G. Harding | Harding
+1923-08-02 | Calvin Coolidge | Coolidge
+1929-03-04 | Herbert Hoover | Hoover
+1933-03-04 | Franklin D. Roosevelt | F. Roosevelt
+1945-04-12 | Harry S. Truman | Truman
+1953-01-20 | Dwight D. Eisenhower | Eisenhower
+1961-01-20 | John F. Kennedy | Kennedy
+1963-11-22 | Lyndon B. Johnson | Johnson
+1969-01-20 | Richard Nixon | Nixon
+1974-08-09 | Gerald Ford | Ford
+1977-01-20 | Jimmy Carter | Carter
+1981-01-20 | Ronald Reagan | Reagan
+1989-01-20 | George H. W. Bush | G. H. W. Bush
+1993-01-20 | Bill Clinton | Clinton
+2001-01-20 | George W. Bush | G. W. Bush
+2009-01-20 | Barack Obama | Obama
+2017-01-20 | Donald Trump | Trump
+2021-01-20 | Joe Biden | Biden
+2025-01-20 | Donald Trump | Trump'''
+
+//---
+
+const string BANK_OF_CANADA_GOVERNORS = '''
+1934-09-08 | Graham Towers | Towers
+1955-01-01 | James Coyne | Coyne
+1961-07-24 | Louis Rasminsky | Rasminsky
+1973-02-01 | Gerald Bouey | Bouey
+1987-02-01 | John Crow | Crow
+1994-02-01 | Gordon Thiessen | Thiessen
+2001-02-01 | David Dodge | Dodge
+2008-02-01 | Mark Carney | Carney
+2013-06-03 | Stephen Poloz | Poloz
+2020-06-03 | Tiff Macklem | Macklem'''
+
+// Governors since 1949: only the years are on record for the earlier ones
+const string BANK_OF_ENGLAND_GOVERNORS = '''
+1949-03-01 | Cameron Cobbold | Cobbold
+1961-07-01 | Earl of Cromer | Cromer
+1966-07-01 | Leslie O'Brien | O'Brien
+1973-07-01 | Gordon Richardson | Richardson
+1983-07-01 | Robin Leigh-Pemberton | Leigh-Pemberton
+1993-07-01 | Eddie George | George
+2003-07-01 | Mervyn King | King
+2013-07-01 | Mark Carney | Carney
+2020-03-16 | Andrew Bailey | Bailey'''
+
+const string BANK_OF_JAPAN_GOVERNORS = '''
+1945-10-09 | Eikichi Araki | Araki
+1946-06-01 | Hisato Ichimada | Ichimada
+1954-12-11 | Eikichi Araki | Araki
+1956-11-30 | Masamichi Yamagiwa | Yamagiwa
+1964-12-17 | Makoto Usami | Usami
+1969-12-17 | Tadashi Sasaki | Sasaki
+1974-12-17 | Teiichiro Morinaga | Morinaga
+1979-12-17 | Haruo Maekawa | Maekawa
+1984-12-17 | Satoshi Sumita | Sumita
+1989-12-17 | Yasushi Mieno | Mieno
+1994-12-17 | Yasuo Matsushita | Matsushita
+1998-03-20 | Masaru Hayami | Hayami
+2003-03-20 | Toshihiko Fukui | Fukui
+2008-03-20 | Masaaki Shirakawa | Shirakawa
+2013-03-20 | Haruhiko Kuroda | Kuroda
+2023-04-09 | Kazuo Ueda | Ueda'''
+
+const string ECB_PRESIDENTS = '''
+1998-06-01 | Wim Duisenberg | Duisenberg
+2003-11-01 | Jean-Claude Trichet | Trichet
+2011-11-01 | Mario Draghi | Draghi
+2019-11-01 | Christine Lagarde | Lagarde
+2027-02-08 | Pablo Hernández de Cos | de Cos'''
+
+const string FED_CHAIRS = '''
+1914-08-10 | Charles S. Hamlin | Hamlin
+1916-08-10 | W. P. G. Harding | Harding
+1922-08-10 | -
+1923-05-01 | Daniel R. Crissinger | Crissinger
+1927-10-04 | Roy A. Young | Young
+1930-09-16 | Eugene Meyer | Meyer
+1933-05-19 | Eugene R. Black | Black
+1934-08-16 | -
+1934-11-15 | Marriner S. Eccles | Eccles
+1948-02-01 | -
+1948-04-15 | Thomas B. McCabe | McCabe
+1951-04-02 | William McChesney Martin | Martin
+1970-02-01 | Arthur F. Burns | Burns
+1978-02-01 | -
+1978-03-08 | G. William Miller | Miller
+1979-08-06 | Paul Volcker | Volcker
+1987-08-11 | Alan Greenspan | Greenspan
+2006-02-01 | Ben Bernanke | Bernanke
+2014-02-03 | Janet Yellen | Yellen
+2018-02-05 | Jerome Powell | Powell
+2026-05-22 | Kevin Warsh | Warsh'''
+
+// Since 1978, when the bank was separated again from the Ministry of Finance
+const string PEOPLES_BANK_OF_CHINA_GOVERNORS = '''
+1978-03-05 | Li Baohua | Li Baohua
+1982-05-04 | Lü Peijian | Lü Peijian
+1985-03-21 | Chen Muhua | Chen Muhua
+1988-04-12 | Li Guixian | Li Guixian
+1993-07-02 | Zhu Rongji | Zhu Rongji
+1995-06-30 | Dai Xianglong | Dai Xianglong
+2002-12-28 | Zhou Xiaochuan | Zhou Xiaochuan
+2018-03-19 | Yi Gang | Yi Gang
+2023-07-25 | Pan Gongsheng | Pan Gongsheng'''
+
+const string RESERVE_BANK_OF_AUSTRALIA_GOVERNORS = '''
+1960-01-14 | H. C. Coombs | Coombs
+1968-07-23 | J. G. Phillips | J. G. Phillips
+1975-07-23 | H. M. Knight | Knight
+1982-08-14 | Bob Johnston | Johnston
+1989-07-19 | M. J. Phillips (acting) | M. J. Phillips
+1989-09-18 | Bernie Fraser | Fraser
+1996-09-18 | Ian Macfarlane | Macfarlane
+2006-09-18 | Glenn Stevens | Stevens
+2016-09-18 | Philip Lowe | Lowe
+2023-09-18 | Michele Bullock | Bullock'''
+
+const string RESERVE_BANK_OF_INDIA_GOVERNORS = '''
+1935-04-01 | Osborne Smith | Smith
+1937-07-01 | James Braid Taylor | Taylor
+1943-02-18 | -
+1943-08-11 | C. D. Deshmukh | Deshmukh
+1949-07-01 | Benegal Rama Rau | Rama Rau
+1957-01-14 | K. G. Ambegaokar | Ambegaokar
+1957-03-01 | H. V. R. Iengar | Iengar
+1962-03-01 | P. C. Bhattacharya | Bhattacharya
+1967-07-01 | L. K. Jha | Jha
+1970-05-04 | B. N. Adarkar | Adarkar
+1970-06-16 | S. Jagannathan | Jagannathan
+1975-05-19 | N. C. Sen Gupta | Sen Gupta
+1975-08-20 | K. R. Puri | Puri
+1977-05-03 | M. Narasimham | Narasimham
+1977-12-01 | I. G. Patel | I. G. Patel
+1982-09-16 | Manmohan Singh | Singh
+1985-01-15 | Amitav Ghosh (interim) | Ghosh
+1985-02-04 | R. N. Malhotra | R. N. Malhotra
+1990-12-22 | S. Venkitaramanan | Venkitaramanan
+1992-12-22 | C. Rangarajan | Rangarajan
+1997-11-22 | Bimal Jalan | Jalan
+2003-09-06 | Y. V. Reddy | Reddy
+2008-09-05 | D. Subbarao | Subbarao
+2013-09-04 | Raghuram Rajan | Rajan
+2016-09-04 | Urjit Patel | U. Patel
+2018-12-12 | Shaktikanta Das | Das
+2024-12-11 | Sanjay Malhotra | S. Malhotra'''
+
+// Chairmen of the Governing Board since the bank opened
+const string SWISS_NATIONAL_BANK_CHAIRMEN = '''
+1907-06-20 | Heinrich Kundert | Kundert
+1915-12-01 | August Burckhardt | Burckhardt
+1924-11-27 | -
+1925-07-01 | Gottlieb Bachmann | Bachmann
+1939-04-01 | Ernst Weber | Weber
+1947-04-01 | Paul Keller | Keller
+1956-06-01 | Walter Schwegler | Schwegler
+1966-09-01 | Edwin Stopper | Stopper
+1974-05-01 | Fritz Leutwiler | Leutwiler
+1985-01-01 | Pierre Languetin | Languetin
+1988-05-01 | Markus Lusser | Lusser
+1996-05-01 | Hans Meyer | Meyer
+2001-01-01 | Jean-Pierre Roth | Roth
+2010-01-01 | Philipp Hildebrand | Hildebrand
+2012-01-09 | Thomas Jordan | Jordan
+2024-10-01 | Martin Schlegel | Schlegel'''
+
+//---
+
+const string CANADA_FINANCE_MINISTERS = '''
+1896-07-20 | William Stevens Fielding | Fielding
+1911-10-10 | Thomas White | White
+1919-08-02 | Henry Drayton | Drayton
+1921-12-29 | William Stevens Fielding | Fielding
+1925-09-05 | James Robb | Robb
+1926-06-29 | Henry Drayton (acting) | Drayton
+1926-07-13 | R. B. Bennett | Bennett
+1926-09-25 | James Robb | Robb
+1929-11-26 | Charles Avery Dunning | Dunning
+1930-08-07 | R. B. Bennett | Bennett
+1932-02-03 | Edgar Nelson Rhodes | Rhodes
+1935-10-24 | Charles Avery Dunning | Dunning
+1939-09-06 | James Ralston | Ralston
+1940-07-08 | James Lorimer Ilsley | Ilsley
+1946-12-10 | Douglas Abbott | Abbott
+1954-07-01 | Walter Harris | Harris
+1957-06-21 | Donald Fleming | Fleming
+1962-08-09 | George Nowlan | Nowlan
+1963-04-22 | Walter L. Gordon | Gordon
+1965-11-11 | Mitchell Sharp | Sharp
+1968-04-20 | Edgar Benson | Benson
+1972-01-28 | John Turner | Turner
+1975-09-10 | Charles Drury (acting) | Drury
+1975-09-26 | Donald Macdonald | Macdonald
+1977-09-16 | Jean Chrétien | Chrétien
+1979-06-04 | John Crosbie | Crosbie
+1980-03-03 | Allan MacEachen | MacEachen
+1982-09-10 | Marc Lalonde | Lalonde
+1984-09-17 | Michael Wilson | Wilson
+1991-04-21 | Don Mazankowski | Mazankowski
+1993-06-25 | Gilles Loiselle | Loiselle
+1993-11-04 | Paul Martin | Martin
+2002-06-02 | John Manley | Manley
+2003-12-12 | Ralph Goodale | Goodale
+2006-02-06 | Jim Flaherty | Flaherty
+2014-03-19 | Joe Oliver | Oliver
+2015-11-04 | Bill Morneau | Morneau
+2020-08-18 | Chrystia Freeland | Freeland
+2024-12-16 | Dominic LeBlanc | LeBlanc
+2025-03-14 | François-Philippe Champagne | Champagne'''
+
+const string FRANCE_FINANCE_MINISTERS = '''
+1958-06-01 | Antoine Pinay | Pinay
+1960-01-13 | Wilfrid Baumgartner | Baumgartner
+1962-01-18 | Valéry Giscard d'Estaing | Giscard d'Estaing
+1966-01-08 | Michel Debré | Debré
+1968-05-30 | Maurice Couve de Murville | Couve de Murville
+1968-07-10 | François-Xavier Ortoli | Ortoli
+1969-06-20 | Valéry Giscard d'Estaing | Giscard d'Estaing
+1974-05-28 | Jean-Pierre Fourcade | Fourcade
+1976-08-27 | Raymond Barre | Barre
+1978-04-05 | René Monory | Monory
+1981-05-22 | Jacques Delors | Delors
+1984-07-19 | Pierre Bérégovoy | Bérégovoy
+1986-03-20 | Édouard Balladur | Balladur
+1988-05-12 | Pierre Bérégovoy | Bérégovoy
+1992-04-02 | Michel Sapin | Sapin
+1993-03-29 | Edmond Alphandéry | Alphandéry
+1995-05-18 | Alain Madelin | Madelin
+1995-08-25 | Jean Arthuis | Arthuis
+1997-06-04 | Dominique Strauss-Kahn | Strauss-Kahn
+1999-11-02 | Christian Sautter | Sautter
+2000-03-28 | Laurent Fabius | Fabius
+2002-05-07 | Francis Mer | Mer
+2004-03-31 | Nicolas Sarkozy | Sarkozy
+2004-11-30 | Hervé Gaymard | Gaymard
+2005-02-25 | Thierry Breton | Breton
+2007-05-18 | Jean-Louis Borloo | Borloo
+2007-06-19 | Christine Lagarde | Lagarde
+2011-06-29 | François Baroin | Baroin
+2012-05-16 | Pierre Moscovici | Moscovici
+2014-04-02 | Michel Sapin | Sapin
+2017-05-17 | Bruno Le Maire | Le Maire
+2024-09-21 | Antoine Armand | Armand
+2024-12-23 | Éric Lombard | Lombard
+2025-10-05 | Roland Lescure | Lescure'''
+
+const string GERMANY_FINANCE_MINISTERS = '''
+1949-09-20 | Fritz Schäffer | Schäffer
+1957-10-29 | Franz Etzel | Etzel
+1961-11-14 | Heinz Starke | Starke
+1962-12-14 | Rolf Dahlgrün | Dahlgrün
+1966-11-08 | Kurt Schmücker | Schmücker
+1966-12-01 | Franz Josef Strauß | Strauß
+1969-10-22 | Alex Möller | Möller
+1971-05-13 | Karl Schiller | Schiller
+1972-07-07 | Helmut Schmidt | Schmidt
+1974-05-16 | Hans Apel | Apel
+1978-02-16 | Hans Matthöfer | Matthöfer
+1982-04-28 | Manfred Lahnstein | Lahnstein
+1982-10-04 | Gerhard Stoltenberg | Stoltenberg
+1989-04-21 | Theo Waigel | Waigel
+1998-10-27 | Oskar Lafontaine | Lafontaine
+1999-03-18 | Werner Müller (acting) | Müller
+1999-04-12 | Hans Eichel | Eichel
+2005-11-22 | Peer Steinbrück | Steinbrück
+2009-10-28 | Wolfgang Schäuble | Schäuble
+2017-10-24 | Peter Altmaier (acting) | Altmaier
+2018-03-14 | Olaf Scholz | Scholz
+2021-12-08 | Christian Lindner | Lindner
+2024-11-07 | Jörg Kukies | Kukies
+2025-05-06 | Lars Klingbeil | Klingbeil'''
+
+// Ministers of the Treasury until it merged into the Ministry of the Economy and Finance in 2001
+const string ITALY_FINANCE_MINISTERS = '''
+1946-07-14 | Epicarmo Corbino | Corbino
+1946-09-18 | Giovanni Battista Bertone | Bertone
+1947-02-02 | Pietro Campilli | Campilli
+1947-05-31 | Luigi Einaudi | Einaudi
+1947-06-06 | Gustavo Del Vecchio | Del Vecchio
+1948-05-24 | Giuseppe Pella | Pella
+1951-07-26 | Ezio Vanoni | Vanoni
+1952-02-02 | Giuseppe Pella | Pella
+1953-08-17 | Silvio Gava | Gava
+1956-01-31 | Ezio Vanoni | Vanoni
+1956-02-16 | Giuseppe Medici | Medici
+1958-07-01 | Giulio Andreotti | Andreotti
+1959-02-15 | Fernando Tambroni | Tambroni
+1960-03-25 | Paolo Emilio Taviani | Taviani
+1962-02-21 | Roberto Tremelloni | Tremelloni
+1963-06-21 | Emilio Colombo | Colombo
+1970-08-06 | Mario Ferrari Aggradi | Ferrari Aggradi
+1972-02-17 | Emilio Colombo | Colombo
+1972-06-26 | Giovanni Malagodi | Malagodi
+1973-07-07 | Ugo La Malfa | La Malfa
+1974-03-14 | Emilio Colombo | Colombo
+1976-07-29 | Gaetano Stammati | Stammati
+1978-03-11 | Filippo Maria Pandolfi | Pandolfi
+1980-10-18 | Beniamino Andreatta | Andreatta
+1982-12-01 | Giovanni Goria | Goria
+1987-07-28 | Giuliano Amato | Amato
+1989-07-22 | Guido Carli | Carli
+1992-06-28 | Piero Barucci | Barucci
+1994-05-10 | Lamberto Dini | Dini
+1996-05-17 | Carlo Azeglio Ciampi | Ciampi
+1999-05-13 | Giuliano Amato | Amato
+2000-04-26 | Vincenzo Visco | Visco
+2001-06-11 | Giulio Tremonti | Tremonti
+2004-07-03 | Silvio Berlusconi (interim) | Berlusconi
+2004-07-16 | Domenico Siniscalco | Siniscalco
+2005-09-22 | Giulio Tremonti | Tremonti
+2006-05-17 | Tommaso Padoa-Schioppa | Padoa-Schioppa
+2008-05-08 | Giulio Tremonti | Tremonti
+2011-11-16 | Mario Monti (interim) | Monti
+2012-07-11 | Vittorio Grilli | Grilli
+2013-04-28 | Fabrizio Saccomanni | Saccomanni
+2014-02-22 | Pier Carlo Padoan | Padoan
+2018-06-01 | Giovanni Tria | Tria
+2019-09-05 | Roberto Gualtieri | Gualtieri
+2021-02-13 | Daniele Franco | Franco
+2022-10-22 | Giancarlo Giorgetti | Giorgetti'''
+
+// The first two postwar terms follow the dates of their cabinets
+const string JAPAN_FINANCE_MINISTERS = '''
+1945-08-17 | Juichi Tsushima | Tsushima
+1945-10-09 | Keizō Shibusawa | Shibusawa
+1946-05-22 | Tanzan Ishibashi | Ishibashi
+1947-05-24 | Tetsu Katayama (acting) | T. Katayama
+1947-06-01 | Shōtarō Yano | Yano
+1947-06-25 | Takeo Kurusu | Kurusu
+1948-03-10 | Tokutarō Kitamura | Kitamura
+1948-10-19 | Sanroku Izumiyama | Izumiyama
+1948-12-14 | Shinzō Ōya (interim) | Ōya
+1949-02-16 | Hayato Ikeda | Ikeda
+1952-10-30 | Tadaharu Mukai | Mukai
+1953-05-21 | Sankurō Ogasawara | Ogasawara
+1954-12-10 | Hisato Ichimada | Ichimada
+1956-12-23 | Hayato Ikeda | Ikeda
+1957-07-10 | Hisato Ichimada | Ichimada
+1958-06-12 | Eisaku Satō | Satō
+1960-07-19 | Mikio Mizuta | Mizuta
+1962-07-18 | Kakuei Tanaka | Tanaka
+1965-06-03 | Takeo Fukuda | Fukuda
+1966-12-03 | Mikio Mizuta | Mizuta
+1968-11-30 | Takeo Fukuda | Fukuda
+1971-07-05 | Mikio Mizuta | Mizuta
+1972-07-07 | Koshiro Ueki | Ueki
+1972-12-22 | Kiichi Aichi | Aichi
+1973-11-25 | Takeo Fukuda | Fukuda
+1974-07-16 | Masayoshi Ōhira | Ōhira
+1976-12-24 | Hideo Bō | Bō
+1977-11-28 | Tatsuo Murayama | Murayama
+1978-12-07 | Ippei Kaneko | Kaneko
+1979-11-09 | Noboru Takeshita | Takeshita
+1980-07-17 | Michio Watanabe | Watanabe
+1982-11-27 | Noboru Takeshita | Takeshita
+1986-07-22 | Kiichi Miyazawa | Miyazawa
+1988-12-09 | Noboru Takeshita (acting) | Takeshita
+1988-12-27 | Tatsuo Murayama | Murayama
+1989-08-10 | Ryutaro Hashimoto | Hashimoto
+1991-10-14 | Toshiki Kaifu (acting) | Kaifu
+1991-11-05 | Tsutomu Hata | Hata
+1992-12-12 | Yoshiro Hayashi | Hayashi
+1993-08-09 | Hirohisa Fujii | Fujii
+1994-06-30 | Masayoshi Takemura | Takemura
+1996-01-11 | Wataru Kubo | Kubo
+1996-11-07 | Hiroshi Mitsuzuka | Mitsuzuka
+1998-01-28 | Ryutaro Hashimoto (acting) | Hashimoto
+1998-01-30 | Hikaru Matsunaga | Matsunaga
+1998-07-30 | Kiichi Miyazawa | Miyazawa
+2001-04-26 | Masajuro Shiokawa | Shiokawa
+2003-09-22 | Sadakazu Tanigaki | Tanigaki
+2006-09-26 | Kōji Omi | Omi
+2007-08-27 | Fukushiro Nukaga | Nukaga
+2008-08-02 | Bunmei Ibuki | Ibuki
+2008-09-24 | Shōichi Nakagawa | Nakagawa
+2009-02-18 | Kaoru Yosano | Yosano
+2009-09-16 | Hirohisa Fujii | Fujii
+2010-01-06 | Naoto Kan | Kan
+2010-06-08 | Yoshihiko Noda | Noda
+2011-09-02 | Jun Azumi | Azumi
+2012-10-01 | Koriki Jojima | Jojima
+2012-12-26 | Tarō Asō | Asō
+2021-10-04 | Shun'ichi Suzuki | Suzuki
+2024-10-01 | Katsunobu Katō | Katō
+2025-10-21 | Satsuki Katayama | S. Katayama'''
+
+const string UK_CHANCELLORS = '''
+1895-06-29 | Michael Hicks Beach | Hicks Beach
+1902-08-11 | Charles Ritchie | Ritchie
+1903-10-09 | Austen Chamberlain | A. Chamberlain
+1905-12-10 | H. H. Asquith | Asquith
+1908-04-16 | David Lloyd George | Lloyd George
+1915-05-25 | Reginald McKenna | McKenna
+1916-12-10 | Bonar Law | Bonar Law
+1919-01-10 | Austen Chamberlain | A. Chamberlain
+1921-04-01 | Robert Horne | Horne
+1922-10-27 | Stanley Baldwin | Baldwin
+1923-08-27 | Neville Chamberlain | N. Chamberlain
+1924-01-22 | Philip Snowden | Snowden
+1924-11-06 | Winston Churchill | Churchill
+1929-06-07 | Philip Snowden | Snowden
+1931-11-05 | Neville Chamberlain | N. Chamberlain
+1937-05-28 | John Simon | Simon
+1940-05-12 | Kingsley Wood | Wood
+1943-09-24 | John Anderson | Anderson
+1945-07-27 | Hugh Dalton | Dalton
+1947-11-13 | Stafford Cripps | Cripps
+1950-10-19 | Hugh Gaitskell | Gaitskell
+1951-10-26 | Rab Butler | Butler
+1955-12-20 | Harold Macmillan | Macmillan
+1957-01-13 | Peter Thorneycroft | Thorneycroft
+1958-01-06 | Derick Heathcoat-Amory | Heathcoat-Amory
+1960-07-27 | Selwyn Lloyd | Lloyd
+1962-07-16 | Reginald Maudling | Maudling
+1964-10-17 | James Callaghan | Callaghan
+1967-11-29 | Roy Jenkins | Jenkins
+1970-06-20 | Iain Macleod | Macleod
+1970-07-25 | Anthony Barber | Barber
+1974-03-05 | Denis Healey | D. Healey
+1979-05-04 | Geoffrey Howe | Howe
+1983-06-11 | Nigel Lawson | Lawson
+1989-10-26 | John Major | Major
+1990-11-28 | Norman Lamont | Lamont
+1993-05-27 | Kenneth Clarke | Clarke
+1997-05-02 | Gordon Brown | Brown
+2007-06-28 | Alistair Darling | Darling
+2010-05-11 | George Osborne | Osborne
+2016-07-13 | Philip Hammond | Hammond
+2019-07-24 | Sajid Javid | Javid
+2020-02-13 | Rishi Sunak | Sunak
+2022-07-05 | Nadhim Zahawi | Zahawi
+2022-09-06 | Kwasi Kwarteng | Kwarteng
+2022-10-14 | Jeremy Hunt | Hunt
+2024-07-05 | Rachel Reeves | Reeves
+2026-07-20 | John Healey | J. Healey'''
+
+const string US_TREASURY_SECRETARIES = '''
+1893-03-07 | John G. Carlisle | Carlisle
+1897-03-06 | Lyman J. Gage | Gage
+1902-02-01 | Leslie M. Shaw | Shaw
+1907-03-04 | George B. Cortelyou | Cortelyou
+1909-03-08 | Franklin MacVeagh | MacVeagh
+1913-03-06 | William Gibbs McAdoo | McAdoo
+1918-12-16 | Carter Glass | Glass
+1920-02-02 | David F. Houston | Houston
+1921-03-04 | Andrew Mellon | Mellon
+1932-02-13 | Ogden L. Mills | Mills
+1933-03-05 | William H. Woodin | Woodin
+1934-01-01 | Henry Morgenthau Jr. | Morgenthau
+1945-07-23 | Fred M. Vinson | Vinson
+1946-06-25 | John W. Snyder | Snyder
+1953-01-21 | George M. Humphrey | Humphrey
+1957-07-29 | Robert B. Anderson | Anderson
+1961-01-21 | C. Douglas Dillon | Dillon
+1965-04-01 | Henry H. Fowler | Fowler
+1968-12-21 | Joseph W. Barr | Barr
+1969-01-22 | David M. Kennedy | Kennedy
+1971-02-11 | John Connally | Connally
+1972-06-12 | George Shultz | Shultz
+1974-05-08 | William E. Simon | Simon
+1977-01-23 | W. Michael Blumenthal | Blumenthal
+1979-08-07 | G. William Miller | Miller
+1981-01-22 | Donald Regan | Regan
+1985-02-04 | James Baker | Baker
+1988-08-17 | M. Peter McPherson (acting) | McPherson
+1988-09-15 | Nicholas F. Brady | Brady
+1993-01-20 | Lloyd Bentsen | Bentsen
+1994-12-22 | Frank N. Newman (acting) | Newman
+1995-01-11 | Robert Rubin | Rubin
+1999-07-02 | Lawrence Summers | Summers
+2001-01-20 | Paul O'Neill | O'Neill
+2002-12-31 | Kenneth W. Dam (acting) | Dam
+2003-02-03 | John W. Snow | Snow
+2006-06-30 | Robert M. Kimmitt (acting) | Kimmitt
+2006-07-10 | Henry Paulson | Paulson
+2009-01-20 | Stuart A. Levey (acting) | Levey
+2009-01-26 | Timothy Geithner | Geithner
+2013-01-25 | Neal S. Wolin (acting) | Wolin
+2013-02-28 | Jack Lew | Lew
+2017-01-20 | Adam Szubin (acting) | Szubin
+2017-02-13 | Steven Mnuchin | Mnuchin
+2021-01-20 | Andy Baukol (acting) | Baukol
+2021-01-26 | Janet Yellen | Yellen
+2025-01-20 | David Lebryk (acting) | Lebryk
+2025-01-28 | Scott Bessent | Bessent'''
+
+//---
+
+const string EUROPEAN_COMMISSION_PRESIDENTS = '''
+1958-01-01 | Walter Hallstein | Hallstein
+1967-07-06 | Jean Rey | Rey
+1970-07-02 | Franco Maria Malfatti | Malfatti
+1972-03-22 | Sicco Mansholt | Mansholt
+1973-01-06 | François-Xavier Ortoli | Ortoli
+1977-01-06 | Roy Jenkins | Jenkins
+1981-01-06 | Gaston Thorn | Thorn
+1985-01-06 | Jacques Delors | Delors
+1995-01-23 | Jacques Santer | Santer
+1999-03-15 | Manuel Marín (acting) | Marín
+1999-09-16 | Romano Prodi | Prodi
+2004-11-22 | José Manuel Barroso | Barroso
+2014-11-01 | Jean-Claude Juncker | Juncker
+2019-12-01 | Ursula von der Leyen | von der Leyen'''
+
+const string IMF_MANAGING_DIRECTORS = '''
+1946-05-06 | Camille Gutt | Gutt
+1951-05-06 | -
+1951-08-03 | Ivar Rooth | Rooth
+1956-10-04 | -
+1956-11-21 | Per Jacobsson | Jacobsson
+1963-05-06 | Frank Southard (acting) | Southard
+1963-09-01 | Pierre-Paul Schweitzer | Schweitzer
+1973-09-01 | Johan Witteveen | Witteveen
+1978-06-18 | Jacques de Larosière | de Larosière
+1987-01-16 | Michel Camdessus | Camdessus
+2000-02-14 | Stanley Fischer (acting) | Fischer
+2000-05-01 | Horst Köhler | Köhler
+2004-03-04 | Anne Krueger (acting) | Krueger
+2004-06-07 | Rodrigo Rato | Rato
+2007-11-01 | Dominique Strauss-Kahn | Strauss-Kahn
+2011-05-18 | John Lipsky (acting) | Lipsky
+2011-07-05 | Christine Lagarde | Lagarde
+2019-09-12 | David Lipton (acting) | Lipton
+2019-10-01 | Kristalina Georgieva | Georgieva'''
+
+const string WORLD_BANK_PRESIDENTS = '''
+1946-06-18 | Eugene Meyer | Meyer
+1946-12-19 | -
+1947-03-17 | John J. McCloy | McCloy
+1949-07-01 | Eugene R. Black | Black
+1963-01-01 | George Woods | Woods
+1968-04-01 | Robert McNamara | McNamara
+1981-07-01 | A. W. Clausen | Clausen
+1986-07-01 | Barber Conable | Conable
+1991-09-01 | Lewis T. Preston | Preston
+1995-05-04 | Ernest Stern (acting) | Stern
+1995-06-01 | James Wolfensohn | Wolfensohn
+2005-06-01 | Paul Wolfowitz | Wolfowitz
+2007-07-01 | Robert Zoellick | Zoellick
+2012-07-01 | Jim Yong Kim | Kim
+2019-02-01 | Kristalina Georgieva (acting) | Georgieva
+2019-04-09 | David Malpass | Malpass
+2023-06-02 | Ajay Banga | Banga'''
+
+//---
+
+enum ViewMode
+    Columns = 'Columns'
+    Timeline = 'Timeline'
+
+const string performanceGroup = 'Performance'
+const string viewTooltip = '''- Columns: one column per tenure at the right edge of the pane, side by side for comparison
+- Timeline: the performance since each tenure began, along the chart's time axis, starting over with every new leader
+The return is the % change from the last close before the tenure to its last close. Dividends count only if the chart's data includes them, as in total return indices (SPXTR, DAX) or dividend-adjusted stock prices.'''
+const string cagrTooltip = 'Adds the Compound Annual Growth Rate (CAGR) below the return in the pane labels. It is the steady yearly rate that leads to the same result, so long and short tenures become comparable. Tenures under a year show only the return.'
+
+viewMode = input.enum(ViewMode.Timeline, title = 'View', tooltip = viewTooltip, display = display.none, group = performanceGroup)
+var bool isTimelineView = viewMode == ViewMode.Timeline
+isCagrShown = input.bool(false, title = 'Show Annualized Return (CAGR)', tooltip = cagrTooltip, display = display.none, group = performanceGroup)
+
+//---
+
+enum LeaderCategory
+    CentralBanks = 'Central Banks'
+    CustomList = 'Custom List'
+    FinanceMinisters = 'Finance Ministers'
+    InternationalInstitutions = 'International Institutions'
+    NationalLeaders = 'National Leaders'
+
+enum NationalLeader
+    ArgentinaPresident = 'Argentina: President'
+    AustraliaPrimeMinister = 'Australia: Prime Minister'
+    BrazilPresident = 'Brazil: President'
+    CanadaPrimeMinister = 'Canada: Prime Minister'
+    ChinaPremier = 'China: Premier'
+    ChinaPresident = 'China: President'
+    FrancePresident = 'France: President'
+    FrancePrimeMinister = 'France: Prime Minister'
+    GermanyChancellor = 'Germany: Chancellor'
+    IndiaPrimeMinister = 'India: Prime Minister'
+    IndonesiaPresident = 'Indonesia: President'
+    ItalyPrimeMinister = 'Italy: Prime Minister'
+    JapanPrimeMinister = 'Japan: Prime Minister'
+    MexicoPresident = 'Mexico: President'
+    SouthAfricaPresident = 'South Africa: President'
+    SouthKoreaPresident = 'South Korea: President'
+    TurkeyPresident = 'Turkey: President'
+    TurkeyPrimeMinister = 'Turkey: Prime Minister'
+    UkPrimeMinister = 'United Kingdom: Prime Minister'
+    UsPresident = 'United States: President'
+
+enum CentralBank
+    BankOfCanada = 'Bank of Canada (BoC): Governor'
+    BankOfEngland = 'Bank of England (BoE): Governor'
+    BankOfJapan = 'Bank of Japan (BoJ): Governor'
+    EuropeanCentralBank = 'European Central Bank (ECB): President'
+    FederalReserve = 'Federal Reserve (Fed): Chair'
+    PeoplesBankOfChina = "People's Bank of China (PBoC): Governor"
+    ReserveBankOfAustralia = 'Reserve Bank of Australia (RBA): Governor'
+    ReserveBankOfIndia = 'Reserve Bank of India (RBI): Governor'
+    SwissNationalBank = 'Swiss National Bank (SNB): Chairman'
+
+enum FinanceMinister
+    Canada = 'Canada: Finance Minister'
+    France = 'France: Finance Minister'
+    Germany = 'Germany: Finance Minister'
+    Italy = 'Italy: Finance Minister'
+    Japan = 'Japan: Finance Minister'
+    UnitedKingdom = 'United Kingdom: Chancellor of the Exchequer'
+    UnitedStates = 'United States: Treasury Secretary'
+
+enum InternationalInstitution
+    EuropeanCommission = 'European Commission: President'
+    Imf = 'IMF: Managing Director'
+    WorldBank = 'World Bank: President'
+
+selectNationalLeaderTenures(NationalLeader office) =>
+    switch office
+        NationalLeader.ArgentinaPresident => ARGENTINA_PRESIDENTS
+        NationalLeader.AustraliaPrimeMinister => AUSTRALIA_PRIME_MINISTERS
+        NationalLeader.BrazilPresident => BRAZIL_PRESIDENTS
+        NationalLeader.CanadaPrimeMinister => CANADA_PRIME_MINISTERS
+        NationalLeader.ChinaPremier => CHINA_PREMIERS
+        NationalLeader.ChinaPresident => CHINA_PRESIDENTS
+        NationalLeader.FrancePresident => FRANCE_PRESIDENTS
+        NationalLeader.FrancePrimeMinister => FRANCE_PRIME_MINISTERS
+        NationalLeader.GermanyChancellor => GERMANY_CHANCELLORS
+        NationalLeader.IndiaPrimeMinister => INDIA_PRIME_MINISTERS
+        NationalLeader.IndonesiaPresident => INDONESIA_PRESIDENTS
+        NationalLeader.ItalyPrimeMinister => ITALY_PRIME_MINISTERS
+        NationalLeader.JapanPrimeMinister => JAPAN_PRIME_MINISTERS
+        NationalLeader.MexicoPresident => MEXICO_PRESIDENTS
+        NationalLeader.SouthAfricaPresident => SOUTH_AFRICA_PRESIDENTS
+        NationalLeader.SouthKoreaPresident => SOUTH_KOREA_PRESIDENTS
+        NationalLeader.TurkeyPresident => TURKEY_PRESIDENTS
+        NationalLeader.TurkeyPrimeMinister => TURKEY_PRIME_MINISTERS
+        NationalLeader.UkPrimeMinister => UK_PRIME_MINISTERS
+        NationalLeader.UsPresident => US_PRESIDENTS
+        => US_PRESIDENTS
+
+selectCentralBankTenures(CentralBank office) =>
+    switch office
+        CentralBank.BankOfCanada => BANK_OF_CANADA_GOVERNORS
+        CentralBank.BankOfEngland => BANK_OF_ENGLAND_GOVERNORS
+        CentralBank.BankOfJapan => BANK_OF_JAPAN_GOVERNORS
+        CentralBank.EuropeanCentralBank => ECB_PRESIDENTS
+        CentralBank.FederalReserve => FED_CHAIRS
+        CentralBank.PeoplesBankOfChina => PEOPLES_BANK_OF_CHINA_GOVERNORS
+        CentralBank.ReserveBankOfAustralia => RESERVE_BANK_OF_AUSTRALIA_GOVERNORS
+        CentralBank.ReserveBankOfIndia => RESERVE_BANK_OF_INDIA_GOVERNORS
+        CentralBank.SwissNationalBank => SWISS_NATIONAL_BANK_CHAIRMEN
+        => FED_CHAIRS
+
+selectFinanceMinisterTenures(FinanceMinister office) =>
+    switch office
+        FinanceMinister.Canada => CANADA_FINANCE_MINISTERS
+        FinanceMinister.France => FRANCE_FINANCE_MINISTERS
+        FinanceMinister.Germany => GERMANY_FINANCE_MINISTERS
+        FinanceMinister.Italy => ITALY_FINANCE_MINISTERS
+        FinanceMinister.Japan => JAPAN_FINANCE_MINISTERS
+        FinanceMinister.UnitedKingdom => UK_CHANCELLORS
+        FinanceMinister.UnitedStates => US_TREASURY_SECRETARIES
+        => US_TREASURY_SECRETARIES
+
+selectInstitutionTenures(InternationalInstitution office) =>
+    switch office
+        InternationalInstitution.EuropeanCommission => EUROPEAN_COMMISSION_PRESIDENTS
+        InternationalInstitution.Imf => IMF_MANAGING_DIRECTORS
+        InternationalInstitution.WorldBank => WORLD_BANK_PRESIDENTS
+        => EUROPEAN_COMMISSION_PRESIDENTS
+
+const string leadersGroup = 'Leaders'
+const string categoryTooltip = '''The kind of leaders to compare. The matching list below becomes active.
+A bar belongs to whoever held office at its midpoint. The daily and weekly timeframes give precise boundaries, the monthly one the longest history, although it can miss a tenure of a few weeks.'''
+const string customListTooltip = '''One tenure per line, such as\n"2024-08-08 | Kelly Ortberg | Ortberg":
+- The date the tenure began, as YYYY-MM-DD. Lines may come in any order.
+- The full name, shown when you hover over a label. (acting) or (interim) in it marks an acting leader.
+- The short name for labels. It is optional and defaults to the last word of the full name.
+A tenure ends where the next one starts. A hyphen in place of the name leaves the post vacant from that date.
+The default lines are an example: the last four Fed chairs.'''
+const string actingTooltip = 'Acting and interim leaders who served while the post was vacant. When off, their time in office belongs to nobody.'
+
+const string CUSTOM_TENURES_EXAMPLE = '''2006-02-01 | Ben Bernanke | Bernanke
+2014-02-03 | Janet Yellen | Yellen
+2018-02-05 | Jerome Powell | Powell
+2026-05-22 | Kevin Warsh | Warsh'''
+
+category = input.enum(LeaderCategory.NationalLeaders, title = 'Category', tooltip = categoryTooltip, display = display.none, group = leadersGroup)
+nationalLeader = input.enum(NationalLeader.UsPresident, title = 'National Leader', active = category == LeaderCategory.NationalLeaders, display = display.none, group = leadersGroup)
+centralBank = input.enum(CentralBank.FederalReserve, title = 'Central Bank', active = category == LeaderCategory.CentralBanks, display = display.none, group = leadersGroup)
+financeMinister = input.enum(FinanceMinister.UnitedStates, title = 'Finance Minister', active = category == LeaderCategory.FinanceMinisters, display = display.none, group = leadersGroup)
+institution = input.enum(InternationalInstitution.EuropeanCommission, title = 'International Institution', active = category == LeaderCategory.InternationalInstitutions, display = display.none, group = leadersGroup)
+customTenures = input.text_area(CUSTOM_TENURES_EXAMPLE, title = 'Custom List (Date | Full Name | Short Name)', tooltip = customListTooltip, active = category == LeaderCategory.CustomList, display = display.none, group = leadersGroup)
+isActingIncluded = input.bool(true, title = 'Include Acting Leaders', tooltip = actingTooltip, display = display.none, group = leadersGroup)
+
+//---
+
+enum ColumnSort
+    HighestToLowest = 'Highest to Lowest'
+    LowestToHighest = 'Lowest to Highest'
+    OldestToNewest = 'Oldest to Newest'
+
+// Inlined from the Size input library, since the script is meant to be open-source
+enum Size
+    Auto = 'Auto'
+    Tiny = 'Tiny'
+    Small = 'Small'
+    Normal = 'Normal'
+    Large = 'Large'
+    Huge = 'Huge'
+
+selectSize(Size inputOption) =>
+    switch inputOption
+        Size.Auto => size.auto
+        Size.Tiny => size.tiny
+        Size.Small => size.small
+        Size.Normal => size.normal
+        Size.Large => size.large
+        Size.Huge => size.huge
+        => size.auto
+
+const string visualsGroup = 'Visuals'
+const string columnSortTooltip = 'The order of the columns from left to right. Only for the "Columns" view.'
+const string chartNamesTooltip = 'The name of each leader above the first bar of their tenure. Hover over it for the dates, returns and maximum drawdown.'
+const string paneLabelsTooltip = 'The name and result of each tenure, with the same details when you hover over a label.'
+const string chartHighlightTooltip = 'Tints every other tenure on the main chart, behind the candles. A vacant post gets its own stripe.'
+const string paneHighlightTooltip = 'Tints the same tenures in the indicator pane. Only for the "Timeline" view.'
+
+columnSort = input.enum(ColumnSort.OldestToNewest, title = 'Sort Columns', tooltip = columnSortTooltip, active = not isTimelineView, display = display.none, group = visualsGroup)
+positiveColor = input.color(#26a69a, title = 'Positive | Negative', inline = 'ResultColors', display = display.none, group = visualsGroup)
+negativeColor = input.color(#ef5350, title = '', inline = 'ResultColors', display = display.none, group = visualsGroup)
+isChartNameShown = input.bool(true, title = 'Show Names on Main Chart', tooltip = chartNamesTooltip, display = display.none, group = visualsGroup)
+isPaneLabelShown = input.bool(true, title = 'Show Labels in Pane', tooltip = paneLabelsTooltip, display = display.none, group = visualsGroup)
+var labelSize = selectSize(input.enum(Size.Small, title = 'Label Size', active = isChartNameShown or isPaneLabelShown, display = display.none, group = visualsGroup))
+isChartHighlighted = input.bool(true, title = 'Highlight on Main Chart', inline = 'ChartHighlight', display = display.none, group = visualsGroup)
+chartHighlightColor = input.color(color.new(color.gray, 85), title = '', inline = 'ChartHighlight', tooltip = chartHighlightTooltip, active = isChartHighlighted, display = display.none, group = visualsGroup)
+isPaneHighlighted = input.bool(true, title = 'Highlight in Pane', inline = 'PaneHighlight', active = isTimelineView, display = display.none, group = visualsGroup)
+paneHighlightColor = input.color(color.new(color.gray, 85), title = '', inline = 'PaneHighlight', tooltip = paneHighlightTooltip, active = isTimelineView and isPaneHighlighted, display = display.none, group = visualsGroup)
+
+//---
+
+method formatName(Tenure this) =>
+    this.isPartial ? this.shortName + '\n(partial)' : this.shortName
+
+method formatResult(Tenure this) =>
+    string returnText = formatPercent(this.percentReturn())
+    float cagr = isCagrShown and not this.isUnderYear() ? this.annualizedReturn() : na
+    na(cagr) ? returnText : returnText + '\n' + formatPercent(cagr) + ' CAGR'
+
+selectResultColor(float value) =>
+    value >= 0 ? positiveColor : negativeColor
+
+//---
+
+[leadersTitle, tenureData] = switch category
+    LeaderCategory.CentralBanks => [str.tostring(centralBank), selectCentralBankTenures(centralBank)]
+    LeaderCategory.FinanceMinisters => [str.tostring(financeMinister), selectFinanceMinisterTenures(financeMinister)]
+    LeaderCategory.InternationalInstitutions => [str.tostring(institution), selectInstitutionTenures(institution)]
+    LeaderCategory.NationalLeaders => [str.tostring(nationalLeader), selectNationalLeaderTenures(nationalLeader)]
+    => [str.tostring(category), customTenures]
+
+var array<Tenure> tenures = array.new<Tenure>()
+var int skippedLines = parseTenures(tenures, tenureData, isActingIncluded)
+var int tenureIndex = 0
+
+// A tenure that began this long before the first bar of history, or one bar if that is longer, is partial
+const int PARTIAL_TOLERANCE_MS = 4 * MS_PER_DAY
+var int partialToleranceMs = math.max(timeframe.in_seconds() * MS_PER_SECOND, PARTIAL_TOLERANCE_MS)
+
+float previousClose = close[1]
+int previousCloseTime = nz(time_close[1], time)
+// A bar belongs to whoever held office at its midpoint, so tenure boundaries round to the nearest bar boundary
+int barMidTime = na(time_close) ? time : time + int((time_close - time) / 2)
+
+while tenureIndex < tenures.size()
+    int endTime = tenures.get(tenureIndex).endTime
+    if na(endTime) or barMidTime < endTime
+        break
+    tenureIndex += 1
+
+Tenure currentTenure = na
+if tenureIndex < tenures.size()
+    Tenure candidate = tenures.get(tenureIndex)
+    if barMidTime >= candidate.startTime
+        currentTenure := candidate
+        currentTenure.recordBar(previousClose, previousCloseTime, partialToleranceMs)
+
+float tenureValue = na
+if not na(currentTenure)
+    tenureValue := currentTenure.percentReturn()
+
+// Counts the changes seen on the chart, vacancies included. By tenureIndex, a tenure too short for a bar would leave
+// both of its neighbors tinted or both plain
+const int VACANT = -1
+int holderIndex = na(currentTenure) ? VACANT : tenureIndex
+var int stripeIndex = 0
+if holderIndex != nz(holderIndex[1], VACANT)
+    stripeIndex += 1
+bool isTinted = stripeIndex % 2 == 1
+
+//---
+
+const color TRANSPARENT_COLOR = #00000000
+const int AREA_TRANSPARENCY = 70
+
+hline(0, title = 'Zero Line', color = color.gray, linestyle = hline.style_dotted)
+
+// Joining the last value of one tenure to the first of the next would look like a crash or a jump
+bool isTenureStart = not na(currentTenure) and currentTenure.firstBarTime == time
+color lineColor = isTenureStart ? na : selectResultColor(tenureValue)
+valuePlot = plot(
+     isTimelineView ? tenureValue : na
+     , title = 'Tenure Performance'
+     , color = lineColor
+     , style = plot.style_linebr
+     , format = format.percent
+     , precision = 1
+     )
+// A transparent zero line for the fill, since fill() takes plots only
+zeroPlot = plot(
+     isTimelineView and not na(tenureValue) ? 0 : na
+     , title = 'Fill Base'
+     , color = TRANSPARENT_COLOR
+     , style = plot.style_linebr
+     , editable = false
+     , display = display.pane
+     )
+fill(valuePlot, zeroPlot, color = isTenureStart ? na : color.new(lineColor, AREA_TRANSPARENCY), title = 'Tenure Performance Fill')
+bgcolor(isTimelineView and isPaneHighlighted and isTinted ? paneHighlightColor : na, title = 'Highlight in Pane')
+bgcolor(isChartHighlighted and isTinted ? chartHighlightColor : na, title = 'Highlight on Main Chart', force_overlay = true)
+
+var array<label> drawnLabels = array.new<label>()
+var array<box> drawnBoxes = array.new<box>()
+var table titleTable = table.new(position.top_center, 1, 1)
+
+drawTimelineLabels(array<Tenure> measuredTenures) =>
+    for tenure in measuredTenures
+        float value = tenure.percentReturn()
+        if not na(value)
+            drawnLabels.push(label.new(
+                 tenure.lastBarTime
+                 , value
+                 , tenure.formatName() + '\n' + tenure.formatResult()
+                 , xloc = xloc.bar_time
+                 , style = value >= 0 ? label.style_label_down : label.style_label_up
+                 , color = selectResultColor(value)
+                 , textcolor = color.white
+                 , size = labelSize
+                 , tooltip = tenure.describe()
+                 ))
+    int(na)
+
+// Drawings positioned by bar index cannot reach further back
+const int MAX_DRAWING_BARS_BACK = 9999
+// Bars on each side of a column's middle bar, which holds the labels. It keeps the column width odd
+const int COLUMN_HALF_WIDTH = 4
+const int COLUMN_WIDTH = 2 * COLUMN_HALF_WIDTH + 1
+const int COLUMN_GAP = int(COLUMN_WIDTH * 2 / 3)
+const int COLUMN_STEP = COLUMN_WIDTH + COLUMN_GAP
+const int COLUMN_TRANSPARENCY = 20
+// Partial columns rest on incomplete history, so they are drawn fainter
+const int PARTIAL_COLUMN_TRANSPARENCY = 70
+
+drawColumns(array<Tenure> measuredTenures) =>
+    array<Tenure> columnTenures = array.new<Tenure>()
+    array<float> columnValues = array.new<float>()
+    for tenure in measuredTenures
+        float value = tenure.percentReturn()
+        if not na(value)
+            columnTenures.push(tenure)
+            columnValues.push(value)
+
+    int columnsCount = columnTenures.size()
+    if columnsCount > 0
+        array<int> drawingOrder = switch columnSort
+            ColumnSort.HighestToLowest => columnValues.sort_indices(order.descending)
+            ColumnSort.LowestToHighest => columnValues.sort_indices(order.ascending)
+            => createSequence(columnsCount)
+
+        // Shrink the layout when the history, or the reach of drawings, is too short for it
+        int availableBars = math.min(bar_index, MAX_DRAWING_BARS_BACK)
+        int step = COLUMN_STEP
+        int halfWidth = COLUMN_HALF_WIDTH
+        if columnsCount * step > availableBars
+            step := math.max(1, int(availableBars / columnsCount))
+            halfWidth := int(step * COLUMN_HALF_WIDTH / COLUMN_STEP)
+
+        for [slot, sourceIndex] in drawingOrder
+            Tenure tenure = columnTenures.get(sourceIndex)
+            float value = columnValues.get(sourceIndex)
+            bool isPositive = value >= 0
+            color resultColor = selectResultColor(value)
+            int fillTransparency = tenure.isPartial ? PARTIAL_COLUMN_TRANSPARENCY : COLUMN_TRANSPARENCY
+            int center = bar_index - halfWidth - (columnsCount - 1 - slot) * step
+            drawnBoxes.push(box.new(
+                 center - halfWidth
+                 , math.max(value, 0)
+                 , center + halfWidth
+                 , math.min(value, 0)
+                 , border_color = resultColor
+                 , bgcolor = color.new(resultColor, fillTransparency)
+                 ))
+            if isPaneLabelShown
+                string details = tenure.describe()
+                drawnLabels.push(label.new(
+                     center
+                     , 0
+                     , tenure.formatName()
+                     , style = isPositive ? label.style_label_up : label.style_label_down
+                     , color = TRANSPARENT_COLOR
+                     , textcolor = chart.fg_color
+                     , size = labelSize
+                     , tooltip = details
+                     ))
+                drawnLabels.push(label.new(
+                     center
+                     , value
+                     , tenure.formatResult()
+                     , style = isPositive ? label.style_label_down : label.style_label_up
+                     , color = TRANSPARENT_COLOR
+                     , textcolor = resultColor
+                     , size = labelSize
+                     , tooltip = details
+                     ))
+    int(na)
+
+drawChartNames(array<Tenure> measuredTenures) =>
+    for tenure in measuredTenures
+        drawnLabels.push(label.new(
+             tenure.firstBarTime
+             , close
+             , tenure.shortName
+             , xloc = xloc.bar_time
+             , yloc = yloc.abovebar
+             , style = label.style_label_down
+             , color = color.new(color.gray, 75)
+             , textcolor = chart.fg_color
+             , size = labelSize
+             , tooltip = tenure.describe()
+             , force_overlay = true
+             ))
+    int(na)
+
+if barstate.islast
+    for drawnLabel in drawnLabels
+        drawnLabel.delete()
+    drawnLabels.clear()
+    for drawnBox in drawnBoxes
+        drawnBox.delete()
+    drawnBoxes.clear()
+
+    array<Tenure> measuredTenures = array.new<Tenure>()
+    for tenure in tenures
+        if tenure.isMeasured()
+            measuredTenures.push(tenure)
+
+    if isTimelineView and isPaneLabelShown
+        drawTimelineLabels(measuredTenures)
+    if not isTimelineView
+        drawColumns(measuredTenures)
+    if isChartNameShown
+        drawChartNames(measuredTenures)
+
+    array<string> messageLines = array.from(leadersTitle + ' | Return (%)')
+    if skippedLines > 0
+        string skippedText = 'Custom List lines skipped: ' + str.tostring(skippedLines)
+        messageLines.push(skippedText + '. Each needs a YYYY-MM-DD date and a name')
+    if measuredTenures.size() == 0
+        messageLines.push('No tenures within the chart history. Try a higher timeframe')
+    titleTable.cell(0, 0, messageLines.join('\n'), text_color = chart.fg_color, text_size = size.normal)
