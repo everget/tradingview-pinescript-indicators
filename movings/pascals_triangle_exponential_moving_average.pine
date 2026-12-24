@@ -1,0 +1,169 @@
+// Copyright (c) 2026-present, Alex Orekhov (everget)
+// This script may be freely distributed under the terms of the GPL-3.0 license.
+//@version=6
+indicator("Pascal's Triangle Exponential Moving Average", shorttitle = 'PTEMA', overlay = true, behind_chart = false)
+
+// References
+// DEMA (1994, by Patrick Mulloy): https://store.traders.com/-v12-c01-smoothi-pdf.html
+// TEMA (1994, by Patrick Mulloy): https://store.traders.com/-v12-c02-smoothi-pdf.html
+// QEMA (2012, by Bruno Pio): https://www.mql5.com/en/code/944
+// PEMA (2012, by Bruno Pio): https://www.mql5.com/en/code/945
+
+//---
+
+// DEMA, TEMA, QEMA and PEMA all combine a chain of EMAs, each taken of the one before it: ema1 = EMA(src),
+// ema2 = EMA(ema1) and so on. The coefficients are a row of Pascal's triangle without its first 1, with alternating
+// signs. The order of the average is both the number of the row and the number of EMAs in the chain.
+//
+//  1 EMA                                       1     1
+//  2 DEMA                                   1     2     1
+//  3 TEMA                                1     3     3     1
+//  4                                  1     4     6     4     1
+//  5 QEMA                          1     5     10    10    5     1
+//  6                            1     6     15    20    15    6     1
+//  7                         1     7     21    35    35    21    7     1
+//  8 PEMA                 1     8     28    56    70    56    28    8     1
+//  9                   1     9     36    84   126   126    84    36    9     1
+// 10                1     10    45   120   210   252   210   120    45    10    1
+// 11             1     11    55   165   330   462   462   330   165    55    11    1
+// 12          1     12    66   220   495   792   924   792   495   220    66    12    1
+// 13       1     13    78   286   715   1287  1716  1716  1287  715   286    78    13    1
+//
+// EMA  = ema1
+// DEMA = 2 * ema1 - ema2
+// TEMA = 3 * ema1 - 3 * ema2 + ema3
+// QEMA = 5 * ema1 - 10 * ema2 + 10 * ema3 - 5 * ema4 + ema5
+// PEMA = 8 * ema1 - 28 * ema2 + 56 * ema3 - 70 * ema4 + 56 * ema5 - 28 * ema6 + 8 * ema7 - ema8
+//
+// Every order adds back a smoothed copy of what the order below it missed: next = previous + EMA(src - previous).
+// Bruno Pio smoothed the missed part with a DEMA and a TEMA instead of an EMA, so his averages skip some orders:
+// QEMA = TEMA + DEMA(src - TEMA) has the order 3 + 2 = 5, and PEMA = QEMA + TEMA(src - QEMA) has the order 5 + 3 = 8.
+
+// Coefficients of the chained EMAs, for example 5, -10, 10, -5, 1 for order 5
+buildCoefficients(int maOrder) =>
+    float[] coefficients = array.new<float>()
+    float coefficient = -1.0
+
+    for position = 1 to maOrder
+        // Steps along the row: C(n, k) = C(n, k - 1) * (n - k + 1) / k
+        coefficient := -coefficient * (maOrder - position + 1) / position
+        coefficients.push(coefficient)
+
+    coefficients
+
+combineEmas(float[] emas, float[] coefficients) =>
+    float combined = 0.0
+
+    for [index, coefficient] in coefficients
+        combined += coefficient * emas.get(index)
+
+    combined
+
+//---
+
+// Number of EMAs in the chain below. 13 is the next step of Bruno Pio's pattern: PEMA + QEMA(src - PEMA), 8 + 5.
+const int MAX_ORDER = 13
+
+const string orderTooltip = '''How many EMAs are chained, which is also the row of Pascal's triangle that gives their coefficients:
+- 1: EMA
+- 2: DEMA, Double EMA
+- 3: TEMA, Triple EMA
+- 5: QEMA, Quadruple EMA
+- 8: PEMA, Pentuple EMA
+The other orders have no common name.
+
+A higher order stays closer to the price but is less smooth. From order 2 up, the line also overshoots after a sharp move.'''
+selectedOrder = input.int(5, minval = 1, maxval = MAX_ORDER, title = 'Order', tooltip = orderTooltip, display = display.none)
+
+const string lengthTooltip = 'Length of every EMA in the chain. The higher the order, the longer the length it needs for the same smoothness. The line starts after about "Order" x "Length" bars of history.'
+length = input.int(20, minval = 1, title = 'Length', tooltip = lengthTooltip, display = display.none)
+
+src = input.source(close, title = 'Source', display = display.none)
+
+const string highlightDirectionTooltip = 'Colors the line blue while it rises and orange while it falls.'
+shouldHighlightDirection = input.bool(true, title = 'Highlight Direction', tooltip = highlightDirectionTooltip, display = display.none)
+
+enum BarColorMode
+    CloseVsPtema = 'Close vs PTEMA'
+    Direction = 'PTEMA Direction'
+
+const string barColorsInline = 'Bar Colors'
+const string barColorsTooltip = '''Colors the price bars according to the selected mode:
+- Close vs PTEMA: green while the close is above the line and red while it is below. A bar that closes exactly on the line keeps its chart color
+- PTEMA Direction: green while the line rises and red while it falls'''
+shouldApplyBarColors = input.bool(true, title = 'Apply Bar Colors', inline = barColorsInline, display = display.none)
+barColorMode = input.enum(BarColorMode.Direction, title = '', tooltip = barColorsTooltip, inline = barColorsInline, active = shouldApplyBarColors, display = display.none)
+
+const string backgroundColorsTooltip = 'Colors the chart background green while the line rises and red while it falls.'
+shouldApplyBackgroundColors = input.bool(false, title = 'Apply Background Colors', tooltip = backgroundColorsTooltip, display = display.none)
+
+//---
+
+float ema1 = ta.ema(src, length)
+float ema2 = ta.ema(ema1, length)
+float ema3 = ta.ema(ema2, length)
+float ema4 = ta.ema(ema3, length)
+float ema5 = ta.ema(ema4, length)
+float ema6 = ta.ema(ema5, length)
+float ema7 = ta.ema(ema6, length)
+float ema8 = ta.ema(ema7, length)
+float ema9 = ta.ema(ema8, length)
+float ema10 = ta.ema(ema9, length)
+float ema11 = ta.ema(ema10, length)
+float ema12 = ta.ema(ema11, length)
+float ema13 = ta.ema(ema12, length)
+
+float[] chainedEmas = array.from(ema1, ema2, ema3, ema4, ema5, ema6, ema7, ema8, ema9, ema10, ema11, ema12, ema13)
+// Built once, on the first bar
+var float[] emaCoefficients = buildCoefficients(maOrder = selectedOrder)
+float ptema = combineEmas(emas = chainedEmas, coefficients = emaCoefficients)
+bool isRising = ptema > ptema[1]
+// There is no direction before the line starts and around the bars where the source has no value
+bool hasDirection = not na(ptema) and not na(ptema[1])
+
+//---
+
+color ptemaColor = shouldHighlightDirection ? (isRising ? color.blue : color.orange) : #ab47bc
+plot(ptema, title = 'PTEMA', linewidth = 2, color = ptemaColor)
+
+//---
+
+const color BULLISH_BAR_COLOR = color.new(#4caf50, 50)
+const color BEARISH_BAR_COLOR = color.new(#f44336, 50)
+const color BULLISH_BACKGROUND_COLOR = color.new(#4caf50, 88)
+const color BEARISH_BACKGROUND_COLOR = color.new(#f44336, 88)
+
+color directionBarColor = hasDirection ? (isRising ? BULLISH_BAR_COLOR : BEARISH_BAR_COLOR) : na
+color closeVsPtemaBarColor = close > ptema ? BULLISH_BAR_COLOR : close < ptema ? BEARISH_BAR_COLOR : na
+
+color ptemaBarColor = switch barColorMode
+    BarColorMode.CloseVsPtema => closeVsPtemaBarColor
+    BarColorMode.Direction => directionBarColor
+
+color ptemaBackgroundColor = hasDirection ? (isRising ? BULLISH_BACKGROUND_COLOR : BEARISH_BACKGROUND_COLOR) : na
+
+barcolor(shouldApplyBarColors ? ptemaBarColor : na, title = 'Bar Color')
+bgcolor(shouldApplyBackgroundColors ? ptemaBackgroundColor : na, title = 'Background Color')
+
+//---
+
+// The alerts follow the slope rather than the plot color, so they still fire when "Highlight Direction" is off
+bool isColorChange = hasDirection and hasDirection[1] and isRising != isRising[1]
+bool isBullishColorChange = isColorChange and isRising
+bool isBearishColorChange = isColorChange and not isRising
+
+alertcondition(
+     isBullishColorChange
+     , title = 'Bullish Color Change'
+     , message = 'PTEMA - Bullish Color Change\nSymbol: {{exchange}}:{{ticker}}\nPrice: {{close}}'
+     )
+alertcondition(
+     isBearishColorChange
+     , title = 'Bearish Color Change'
+     , message = 'PTEMA - Bearish Color Change\nSymbol: {{exchange}}:{{ticker}}\nPrice: {{close}}'
+     )
+alertcondition(
+     isColorChange
+     , title = 'Any Color Change'
+     , message = 'PTEMA - Any Color Change\nSymbol: {{exchange}}:{{ticker}}\nPrice: {{close}}'
+     )
